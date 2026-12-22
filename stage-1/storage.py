@@ -1,0 +1,101 @@
+"""Durable journal and portable transfer format."""
+
+import hashlib
+import hmac
+import json
+import sqlite3
+
+from routes import resolve
+from state import EMPTY_RESET, State
+from validation import APIError, require, reset
+
+
+FORMAT = "exposure-stage-1/journal/1"
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":"), sort_keys=True)
+
+
+def pairs(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("Duplicate JSON member")
+    return result
+
+
+def invalid_constant(value):
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def decode(value):
+    return json.loads(value, object_pairs_hook=pairs, parse_constant=invalid_constant)
+
+
+def replay(state, event, encoded_body=None):
+    caller, path, key, body, status, reply = event
+    if status in (200, 201):
+        route, target = resolve("POST", path)
+        state.apply(route.name, target, body, reply)
+    state.replies[(tuple(caller), key)] = (
+        path, encode(body) if encoded_body is None else encoded_body, status, reply,
+    )
+
+
+def restore(initial, events):
+    state = State(initial)
+    for event in events:
+        replay(state, event)
+    return state
+
+
+def export_document(initial, events):
+    contents = {"format": FORMAT, "reset": initial, "journal": events}
+    checksum = hashlib.sha256(encode(contents).encode()).hexdigest()
+    return dict(contents, checksum=checksum)
+
+
+def read_document(document):
+    try:
+        require(type(document) is dict and document.keys() == {"format", "reset", "journal", "checksum"})
+        initial, events = document["reset"], document["journal"]
+        require(document["format"] == FORMAT and type(events) is list)
+        checksum = document["checksum"]
+        require(type(checksum) is str and checksum.isascii())
+        require(hmac.compare_digest(checksum, export_document(initial, events)["checksum"]))
+        if initial != EMPTY_RESET:
+            reset(initial)
+        candidate = restore(initial, events)
+        return candidate, events
+    except (AttributeError, KeyError, IndexError, ValueError, TypeError, RecursionError):
+        raise APIError(422, "validation_failed", "Invalid state transfer document") from None
+
+
+class Store:
+    def __init__(self, filename):
+        self.db = sqlite3.connect(filename, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        with self.db:
+            self.db.execute("CREATE TABLE IF NOT EXISTS configuration (id INTEGER PRIMARY KEY, body TEXT)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY, event TEXT)")
+        row = self.db.execute("SELECT body FROM configuration WHERE id=1").fetchone()
+        initial = decode(row[0]) if row else EMPTY_RESET
+        self.events = [decode(event) for event, in self.db.execute("SELECT event FROM journal ORDER BY id")]
+        self.state = restore(initial, self.events)
+
+    def record(self, event, encoded_body):
+        with self.db:
+            self.db.execute("INSERT INTO journal (event) VALUES (?)", (encode(event),))
+        replay(self.state, event, encoded_body)
+        self.events.append(event)
+
+    def replace(self, state, events):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO configuration (id, body) VALUES (1, ?)",
+                            (encode(state.initial),))
+            self.db.execute("DELETE FROM journal")
+            self.db.executemany("INSERT INTO journal (event) VALUES (?)",
+                                ((encode(event),) for event in events))
+        self.state = state
+        self.events = events
