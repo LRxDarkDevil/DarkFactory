@@ -63,7 +63,7 @@ class Model:  # pylint: disable=too-many-instance-attributes
                 return 200, self.read(caller, parts, body)
             return self.write(caller, path, parts, body, key)
         except Refused as no:
-            return no.status, {"error": {"code": no.code}}
+            return no.status, {"error": {"code": no.code, "message": no.code}}
 
     def write(self, caller, path, parts, body, key):  # pylint: disable=too-many-arguments,too-many-positional-arguments
         action = parts[-1]
@@ -85,7 +85,7 @@ class Model:  # pylint: disable=too-many-instance-attributes
             answer = getattr(self, "do_" + action)(body, *parts[1:2])
             self.day = body["day"]
         except Refused as no:
-            answer = no.status, {"error": {"code": no.code}}
+            answer = no.status, {"error": {"code": no.code, "message": no.code}}
         self.keys[caller, key] = path, copy.deepcopy(body), copy.deepcopy(answer)
         return answer
 

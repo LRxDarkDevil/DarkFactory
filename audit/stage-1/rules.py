@@ -149,3 +149,23 @@ def inside(v: tuple, bounds: list) -> bool:
 
 def days_to_fix(severity: int) -> int:
     return 7 if severity >= 90 else 30 if severity >= 70 else 90 if severity >= 40 else 180
+
+
+def reset(body) -> None:
+    """The body of `POST /_test/reset` (spec §4)."""
+    fields(body, {"teams", "deployments", "feed_token", "scanner_token", "ops_token"})
+    need(isinstance(body["teams"], list) and isinstance(body["deployments"], list))
+    tokens = [text(body[f"{role}_token"]) for role in ("feed", "scanner", "ops")]
+    teams, deployments = [], []
+    for one in body["teams"]:
+        fields(one, {"team_id", "token"})
+        teams.append(matching(IDENT, one["team_id"]))
+        tokens.append(text(one["token"]))
+    for one in body["deployments"]:
+        fields(one, {"deployment_id", "team_id", "criticality", "windows"})
+        deployments.append(matching(IDENT, one["deployment_id"]))
+        need(isinstance(one["team_id"], str) and one["team_id"] in teams)
+        integer(one["criticality"], 1, 5)
+        windows(one["windows"])
+    for ids in (tokens, teams, deployments):
+        need(len(set(ids)) == len(ids))
