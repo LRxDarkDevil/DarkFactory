@@ -2,8 +2,8 @@
 
     wsl -d Ubuntu -- /home/hello/dfenv/bin/python run_audit.py COMMIT [--only NAME ...]
 
-Each part has its own containers, held to spec §2, so the parts run side by side. The load
-checks come after them, one at a time, since they measure time. Logs go to `band-work/checks/audit-COMMIT/`.
+Each part has its own containers, held to spec §2, and the parts run one after another: checks
+side by side overload the machine. Logs go to `band-work/checks/audit-COMMIT/`.
 The shared `RUNNING` folder is held throughout.
 """
 from __future__ import annotations
@@ -19,16 +19,16 @@ HERE = pathlib.Path(__file__).resolve().parent
 WORK = HERE.parents[2]
 PORT = 18200
 # name -> (pytest arguments, containers it needs)
-SIDE_BY_SIDE = {
+PARTS = {
     "contract": (["test_contract.py", "test_domain.py"], 1),
     "state": (["test_state.py"], 2),
     "fuzz-a": (["test_fuzz.py", "-k", "random_run and not across and (0 or 1 or 2 or 3)"], 1),
     "fuzz-b": (["test_fuzz.py", "-k", "random_run and not across and not (0 or 1 or 2 or 3)"], 1),
     "fuzz-import": (["test_fuzz.py", "-k", "across_import"], 2),
     "fuzz-kill": (["test_fuzz.py", "-k", "across_kills"], 1),
+    "load-spread": (["test_load.py", "-s", "-k", "spread"], 1),
+    "load-dense": (["test_load.py", "-s", "-k", "dense"], 1),
 }
-LAST = {"load-spread": (["test_load.py", "-s", "-k", "spread"], 1),
-        "load-dense": (["test_load.py", "-s", "-k", "dense"], 1)}
 
 
 def run(*command, **options) -> str:
@@ -109,9 +109,9 @@ def main() -> None:
                            stdout=out, stderr=subprocess.STDOUT)
         print(f"built {commit} in {time.monotonic() - began:.0f} s", flush=True)
         containers, fine = Containers(image), True
-        for group in (SIDE_BY_SIDE, *({name: part} for name, part in LAST.items())):
-            parts = {k: v for k, v in group.items() if not args.only or k in args.only}
-            fine &= play(parts, containers, logs)
+        for name, part in PARTS.items():
+            if not args.only or name in args.only:
+                fine &= play({name: part}, containers, logs)
         print("ALL PASSED" if fine else f"FAILED, see {logs}")
     finally:
         if containers:
