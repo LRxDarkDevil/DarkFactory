@@ -233,8 +233,3 @@ class State:
                     via = self.dependencies.via(record)
                 result.append(row(deployment, advisory, packages[package], exposure, day, via[package]))
         return {"exposures": result, "has_more": False}
-
-
-    @property
-    def summary(self):
-        return self.risk.snapshot()

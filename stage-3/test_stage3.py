@@ -1,5 +1,8 @@
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import patch
 from pathlib import Path
 
 from service import Service
@@ -121,3 +124,24 @@ class TestStageThree(unittest.TestCase):
         plan = self.post("/plans", "ops", {"day": 7, "slots": 3}, 201)["plan"]
         self.assertEqual({row["package"]: row["version"] for row in plan["upgrades"]},
                          {"api": "2.0.0", "lib": "1.1.0", "worker": "2.0.0"})
+
+
+    def test_reads_can_finish_while_a_plan_search_is_running(self):
+        entered, release = Event(), Event()
+
+        def planner(_state, _day, _slots):
+            entered.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("plan test did not release")
+            return []
+
+        with patch("state.make_upgrades", planner), ThreadPoolExecutor(max_workers=2) as pool:
+            plan = pool.submit(self.call, "POST", "/plans", "ops", {"day": 2, "slots": 5}, "plan")
+            try:
+                self.assertTrue(entered.wait(timeout=3))
+                read = pool.submit(self.call, "GET", "/summary", "ops")
+                self.assertEqual(read.result(timeout=1)[1]["day"], 0)
+            finally:
+                release.set()
+            self.assertEqual(plan.result(timeout=2)[0], 201)
+        self.assertEqual(self.call("GET", "/summary", "ops")[1]["day"], 2)

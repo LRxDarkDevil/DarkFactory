@@ -3,18 +3,22 @@
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 
+from dependencies import slot_key
+from graph_search import GraphUpgrades
 from package_versions import version_key
+from tree_search import TreeUpgrades
 
 
-def slot_key(deployment, package, version):
-    return package, version, deployment if package[0] == "plain" else ""
+class PropagationNeeded(Exception):
+    pass
 
 
 class UpgradeSearch:
-    def __init__(self, state, deployment, released, classes=None):
+    def __init__(self, state, deployment, released, classes=None, trees=None):
         self.deployment = deployment
         self.catalog = state.dependencies
         self.classes = {} if classes is None else classes
+        self.trees = {} if trees is None else trees
         self.components = {}
         self.current = {package: version_key(package[0], version)
                         for package, version in state.packages[deployment].items()}
@@ -99,11 +103,32 @@ class UpgradeSearch:
                     return False
         return True
 
-    def find(self, package, targets, fixed, paid, budget):
+    def find(self, package, targets, fixed, paid, budget, max_steps=None):
         """Find a completion without changing any version already chosen in the plan."""
         if package in fixed:
             return None
+        component = self.component(package)
+        if component not in self.trees:
+            installed = {member for member, _ in component}
+            edges = sum(len(self.catalog.neighbors.get(member, set()) & installed) for member in installed)
+            self.trees[component] = (TreeUpgrades(component, self.catalog, self.options)
+                                     if edges == 2 * (len(component) - 1) else None)
+        solver = self.trees[component]
+        if isinstance(solver, TreeUpgrades):
+            return solver.find(self.deployment, package, targets, fixed, paid, budget)
+
+        # Fast forced assignments handle the common small repair without building matrices.
+        # On wider searches, prune the full domains before branching.
+        try:
+            return self._quick_find(package, targets, fixed, paid, budget)
+        except PropagationNeeded:
+            if solver is None:
+                solver = self.trees[component] = GraphUpgrades(component, self.catalog, self.options)
+            return solver.find(self.deployment, package, targets, fixed, paid, budget, max_steps)
+
+    def _quick_find(self, package, targets, fixed, paid, budget):
         dead = set()
+        steps = [0]
         moved = dict(fixed)
         seen = set()
         for target in targets:
@@ -115,13 +140,16 @@ class UpgradeSearch:
             if extra > budget or not self.viable(package, target, moved):
                 continue
             moved[package] = target
-            solution = self._complete(moved, paid, budget - extra, dead)
+            solution = self._complete(moved, paid, budget - extra, dead, steps)
             del moved[package]
             if solution is not None:
                 return {key: version for key, version in solution.items() if key not in fixed}
         return None
 
-    def _complete(self, moved, paid, budget, dead):
+    def _complete(self, moved, paid, budget, dead, steps):
+        steps[0] += 1
+        if steps[0] > 24:
+            raise PropagationNeeded
         outcome = self.inspect(moved)
         if outcome is None:
             return None
@@ -157,7 +185,7 @@ class UpgradeSearch:
             package, available = choices
             for cost, version in sorted(available, key=lambda option: option[0]):
                 moved[package] = version
-                solution = self._complete(moved, paid, budget - cost, dead)
+                solution = self._complete(moved, paid, budget - cost, dead, steps)
                 del moved[package]
                 if solution is not None:
                     return solution

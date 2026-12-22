@@ -51,11 +51,25 @@ def restore(initial, events, history_floor=0):
     return state
 
 
+def checksum_journal(initial, encoded, format_name, floor):
+    digest = hashlib.sha256()
+    prefix = '{"format":' + encode(format_name)
+    if format_name == FORMAT:
+        prefix += ',"history_floor":' + encode(floor)
+    digest.update((prefix + ',"journal":[').encode())
+    for index, event in enumerate(encoded):
+        if index:
+            digest.update(b",")
+        digest.update(event.encode())
+    digest.update(('],"reset":' + encode(initial) + '}').encode())
+    return digest.hexdigest()
+
+
 def export_document(initial, events, format_name=FORMAT, history_floor=0):
     contents = {"format": format_name, "reset": initial, "journal": events}
     if format_name == FORMAT:
         contents["history_floor"] = history_floor
-    checksum = hashlib.sha256(encode(contents).encode()).hexdigest()
+    checksum = checksum_journal(initial, map(encode, events), format_name, history_floor)
     return dict(contents, checksum=checksum)
 
 
@@ -73,15 +87,16 @@ def read_document(document):
         floor = integer(document.get("history_floor", 0))
         checksum = document["checksum"]
         require(type(checksum) is str and checksum.isascii())
-        canonical = export_document(initial, events, format_name, floor)
-        require(hmac.compare_digest(checksum, canonical["checksum"]))
+        encoded = list(map(encode, events))
+        expected_checksum = checksum_journal(initial, encoded, format_name, floor)
+        require(hmac.compare_digest(checksum, expected_checksum))
         if initial != EMPTY_RESET:
             reset(initial)
         candidate = restore(initial, events, floor)
         if format_name != FORMAT:
             candidate.history_floor = candidate.day
         require(candidate.history_floor <= candidate.day)
-        return candidate, events
+        return candidate, events, encoded
     except (AttributeError, KeyError, IndexError, ValueError, TypeError, RecursionError):
         raise APIError(422, "validation_failed", "Invalid state transfer document") from None
 
@@ -107,12 +122,12 @@ class Store:
         replay(self.state, event, encoded_body)
         self.events.append(event)
 
-    def replace(self, state, events):
+    def replace(self, state, events, encoded):
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO configuration (id, body) VALUES (1, ?)",
                             (encode({"reset": state.initial, "history_floor": state.history_floor}),))
             self.db.execute("DELETE FROM journal")
             self.db.executemany("INSERT INTO journal (event) VALUES (?)",
-                                ((encode(event),) for event in events))
+                                ((event,) for event in encoded))
         self.state = state
         self.events = events

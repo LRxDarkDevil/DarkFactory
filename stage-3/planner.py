@@ -6,12 +6,16 @@ from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
 from itertools import accumulate, islice
 from math import exp
+import logging
 
+from dependencies import slot_key
 from package_versions import package_key
-from upgrade_search import UpgradeSearch, slot_key
+from upgrade_search import UpgradeSearch
 
 
 SHARED_TARGET_LIMIT = 64
+SPECULATIVE_COMPONENT_LIMIT = 160
+EXACT_COMPLETION_LIMIT = 64
 
 
 @dataclass(slots=True)
@@ -172,8 +176,10 @@ class Planning:
         self.chosen = defaultdict(dict)
         self.contexts = {}
         self.classes = {}
+        self.trees = {}
         self.bundles = {}
         self.completions = {}
+        self.searches_deferred = False
         self.available = {
             dep: record for dep, record in state.deployments.items()
             if day % 7 in record["windows"] and not state.frozen(dep, day)
@@ -194,7 +200,7 @@ class Planning:
 
     def context(self, dep):
         if dep not in self.contexts:
-            self.contexts[dep] = UpgradeSearch(self.state, dep, self.released, self.classes)
+            self.contexts[dep] = UpgradeSearch(self.state, dep, self.released, self.classes, self.trees)
         return self.contexts[dep]
 
     def releases(self, package):
@@ -236,6 +242,7 @@ class Planning:
         return total * self.available[dep]["criticality"]
 
     def generate(self):
+        speculative = 0
         for dep, packages in self.open_packages.items():
             for package in packages:
                 targets = self.targets(dep, package)
@@ -248,12 +255,21 @@ class Planning:
                 search = self.context(dep)
                 component = search.component(package)
                 for target in targets:
+                    single = {package: target}
+                    if search.allows(single):
+                        self.offer(dep, single)
+                        continue
                     key = (component, package, target)
                     if key not in self.bundles:
-                        self.bundles[key] = search.find(package, (target,), {}, set(), self.slots)
+                        if speculative >= SPECULATIVE_COMPONENT_LIMIT:
+                            self.searches_deferred = True
+                            continue
+                        speculative += 1
+                        self.bundles[key] = search.find(package, (target,), {}, set(), self.slots, max_steps=24)
                     bundle = self.bundles[key]
                     if bundle:
                         self.offer(dep, bundle)
+
 
     def offer(self, dep, moves):
         group = tuple(sorted(slot_key(dep, package, version) for package, version in moves.items()))
@@ -346,6 +362,8 @@ class Planning:
 
     def complete(self):
         """Prove no more closing set fits whenever any slots remain."""
+        exact = 0
+        fallback = False
         while len(self.paid) < self.slots:
             prior = len(self.paid)
             for dep, packages in self.open_packages.items():
@@ -362,11 +380,46 @@ class Planning:
                     if package not in self.related:
                         self.add(dep, {package: targets[0]})
                         continue
+                    if exact >= EXACT_COMPLETION_LIMIT and self.searches_deferred and not fallback:
+                        fallback = True
+                        before = len(self.paid)
+                        self.fill_safe()
+                        logging.info("Deferred dependency searches: used %d safe slots", len(self.paid) - before)
+                        room = self.slots - len(self.paid)
+                        if not room:
+                            return
+                        if package in self.chosen[dep]:
+                            continue
+                    exact += 1
                     moves = self.find_completion(dep, package, targets, room)
                     if moves:
                         self.add(dep, moves)
             if len(self.paid) == prior:
                 return
+
+    def fill_safe(self):
+        """Spend remaining slots on compatible upgrades that open no exposure."""
+        # Plain upgrades can always consume one slot. On shared ecosystems,
+        # prefer targets that need a new slot so this pass can reach the budget.
+        for dep in self.available:
+            search = self.context(dep)
+            for package, current in sorted(search.current.items()):
+                if len(self.paid) >= self.slots:
+                    return
+                if package in self.chosen[dep]:
+                    continue
+                coverage = self.releases(package)
+                current_mask = coverage.masks[coverage.positions[current]]
+                for target in reversed(search.options[package]):
+                    if slot_key(dep, package, target) in self.paid:
+                        continue
+                    if coverage.masks[coverage.positions[target]] & ~current_mask:
+                        continue
+                    upgrade = {package: target}
+                    if self.fits(dep, upgrade):
+                        self.add(dep, upgrade)
+                        break
+
 
     def add_safe_upgrades(self):
         """Use paid shared slots to move compatible installations without opening exposures."""

@@ -15,6 +15,8 @@ class Service:
     def __init__(self, database):
         self.store = Store(database)
         self.lock = Lock()
+        self.read_gate = Lock()
+        self.planning = False
         self.pending = SimpleQueue()
         self.worker = Thread(target=self.process, name="request-journal", daemon=True)
         self.worker.start()
@@ -43,16 +45,37 @@ class Service:
                 batch.pop()
             with self.lock:
                 try:
-                    with self.store.db:
-                        answers = [self.answer(*args) for _, args in batch]
+                    self.commit_batch(batch)
                 except Exception:
                     logging.exception("Request batch failed")
+                    self.store.db.rollback()
                     self.store.reload()
-                    answers = [issue(500, "internal_error", "Request could not be completed")] * len(batch)
-            for (future, _), answer in zip(batch, answers):
-                future.set_result(answer)
+                    for future, _ in batch:
+                        if not future.done():
+                            future.set_result(issue(500, "internal_error", "Request could not be completed"))
             if closing:
                 return
+
+    def commit_batch(self, batch):
+        ready = []
+        for future, args in batch:
+            route = args[0]
+            # Publish preceding writes before planning opens the concurrent read path.
+            if route and route.name == "plan" and ready:
+                self.sync(ready)
+                ready = []
+            ready.append((future, self.answer(*args)))
+        self.sync(ready)
+
+    def sync(self, ready):
+        try:
+            self.store.db.commit()
+        except Exception:
+            self.store.db.rollback()
+            raise
+        for future, result in ready:
+            future.set_result(result)
+
 
     def answer(self, *args):
         try:
@@ -78,8 +101,14 @@ class Service:
                 return 200, export_document(initial, events, history_floor=history_floor)
             if route and route.name in ("reset", "import"):
                 return self.replace(route.name, self.parse(raw_body))
+            args = (route, target, method, path, query, headers, raw_body)
+            if method == "GET":
+                # A plan search reads a committed snapshot until it is ready to journal.
+                with self.read_gate:
+                    if self.planning:
+                        return self.answer(*args)
             future = Future()
-            self.pending.put((future, (route, target, method, path, query, headers, raw_body)))
+            self.pending.put((future, args))
             return future
         except APIError as error:
             return error.status, error.body
@@ -94,11 +123,11 @@ class Service:
     def replace(self, operation, body):
         if operation == "reset":
             reset(body)
-            state, events = State(body), []
+            state, events, encoded = State(body), [], []
         else:
-            state, events = read_document(body)
+            state, events, encoded = read_document(body)
         with self.lock:
-            self.store.replace(state, events)
+            self.store.replace(state, events, encoded)
         return 204, None
 
     def authorized(self, route, target, method, path, query, headers, raw_body):
@@ -146,7 +175,16 @@ class Service:
             return issue(409, "idempotency_key_reuse", "Key was used for a different request")
 
         try:
-            status, reply = state.prepare(name, target, body, caller)
+            if name == "plan":
+                with self.read_gate:
+                    self.planning = True
+                try:
+                    status, reply = state.prepare(name, target, body, caller)
+                finally:
+                    with self.read_gate:
+                        self.planning = False
+            else:
+                status, reply = state.prepare(name, target, body, caller)
         except APIError as error:
             status, reply = error.status, error.body
         self.store.record((caller, path, key, body, status, reply), encoded_body)

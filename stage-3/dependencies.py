@@ -8,6 +8,10 @@ from functools import lru_cache
 from package_versions import package_key, version_key
 
 
+def slot_key(deployment, package, version):
+    return package, version, deployment if package[0] == "plain" else ""
+
+
 @dataclass(frozen=True, slots=True)
 class Requirement:
     package: tuple
