@@ -8,6 +8,8 @@ from kit import Service
 def pytest_addoption(parser):
     parser.addoption("--url", required=True, help="the service under test")
     parser.addoption("--container", help="its container in WSL, for the restart checks")
+    parser.addoption("--stage-1-url", help="a stage 1 service, for the upgrade checks")
+    parser.addoption("--shots", help="the folder for the dashboard's screenshots")
     parser.addoption("--other-url", help="a second, separate copy, for export and import")
 
 
@@ -17,9 +19,11 @@ def connection(request):
 
 
 @pytest.fixture
-def s(connection):
-    """The service, freshly reset with the small fleet."""
+def s(connection, request):
+    """The service, freshly reset with the small fleet. The checks carried over from stage 1
+    use no ecosystem, and see answers as stage 1 gave them."""
     connection.reset()
+    connection.stage_1_view = request.module.__name__ in ("test_domain", "test_state")
     return connection
 
 
@@ -37,4 +41,15 @@ def other(request):
         pytest.skip("needs --other-url")
     copy = Service(url)
     copy.reset()
+    copy.stage_1_view = request.module.__name__ == "test_state"
     return copy
+
+
+@pytest.fixture
+def stage_1(request):
+    url = request.config.getoption("--stage-1-url")
+    if not url:
+        pytest.skip("needs --stage-1-url")
+    old = Service(url)
+    old.reset()
+    return old

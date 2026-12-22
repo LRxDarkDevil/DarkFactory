@@ -32,6 +32,18 @@ def named(got, want):
     return got
 
 
+def unplain(value):
+    """`value` as stage 1 wrote it, after checking that each record naming a package says that
+    it is in `plain` (item 39)."""
+    if isinstance(value, list):
+        return [unplain(one) for one in value]
+    if not isinstance(value, dict):
+        return value
+    if "package" in value:
+        assert value.get("ecosystem") == "plain", value
+    return {k: unplain(v) for k, v in value.items() if k != "ecosystem"}
+
+
 class Service:
     """The service under test. Every call returns (status, parsed body or None)."""
 
@@ -40,6 +52,7 @@ class Service:
         self.http = httpx.Client(base_url=self.url, timeout=10, limits=httpx.Limits(
             max_connections=60, max_keepalive_connections=60))
         self.slowest = (0.0, "")
+        self.stage_1_view = False       # drop `"ecosystem": "plain"` from answers
 
     def call(self, method, path, token=OPS, body=None, key=None, raw=None, headers=None, **params):  # pylint: disable=too-many-arguments,too-many-positional-arguments
         head = {**({"Authorization": f"Bearer {token}"} if token is not None else {}),
@@ -58,6 +71,8 @@ class Service:
         if got.status_code >= 400:
             assert set(answer) >= {"error"} and isinstance(answer["error"]["code"], str) \
                 and isinstance(answer["error"]["message"], str), answer
+        if self.stage_1_view and not path.startswith("/_test"):
+            answer = unplain(answer)
         return got.status_code, answer
 
     def get(self, path, token=OPS, **params):
@@ -99,6 +114,14 @@ class Service:
 
     def plan(self, day=0, slots=1, key=None):
         return self.post("/plans", OPS, {"day": day, "slots": slots}, key)
+
+    def yank(self, version, day=0, package="libz", key=None, **where):
+        return self.post("/yanks", FEED, {"package": package, "version": version, "day": day,
+                                          **where}, key)
+
+    def freeze(self, deployment_id, first, last, day=0, token=OPS, key=None):  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        return self.post("/freezes", token, {"deployment_id": deployment_id, "from": first,
+                                             "until": last, "day": day}, key)
 
     def exposures(self, token=OPS, **params) -> list:
         status, body = self.get("/exposures", token, **{"limit": 500, **params})
