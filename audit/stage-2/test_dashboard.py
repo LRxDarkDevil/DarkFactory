@@ -43,6 +43,11 @@ def page(browser, s, request):
                 one.set_viewport_size({"width": width, "height": height})
                 one.wait_for_timeout(150)
                 one.screenshot(path=f"{folder}/{state}-{size}.png")
+                select = one.locator(tid("exposures-ecosystem"))
+                if select.is_visible():
+                    select.evaluate("e => e.scrollIntoView()")
+                    one.screenshot(path=f"{folder}/{state}-{size}-rows.png")
+                    one.evaluate("scrollTo(0, 0)")
             one.set_viewport_size({"width": 1440, "height": 900})
     one.shoot = shoot
     one.goto(s.url + "/dashboard")
@@ -165,22 +170,24 @@ def test_first_fifty(page, s):                                                  
     page.shoot("4-fifty")
 
 
-def test_wrong_tokens(page, s):                                                      # item 59
+@pytest.mark.parametrize("token", ["nobody", FEED, SCANNER, "tok-1", "", "\u00e9\u4e2d"], ids=ascii)
+@pytest.mark.parametrize("after_open", [False, True])
+def test_wrong_tokens(page, s, token, after_open):                                  # item 59
     fill(s)
-    for token in ("nobody", FEED, SCANNER, "tok-1", "", "\u00e9\u4e2d"):
-        opened(page, token)
-        error = page.locator(tid("dashboard-error"))
-        assert error.is_visible() and error.inner_text().strip(), token
-        no_fleet(page)
-    page.shoot("5-error")
+    if after_open:
+        opened(page)
+        page.locator(tid("summary-day")).wait_for()
+    page.fill(tid("dashboard-token"), token)
+    page.click(tid("dashboard-open"))
+    error = page.locator(tid("dashboard-error"))
+    page.wait_for_timeout(700)
+    page.shoot("5-error-" + (token if token.isascii() and token else "empty" if not token else "non-ascii"))
+    assert error.is_visible() and error.inner_text().strip()
+    no_fleet(page)
     opened(page)                                             # and it recovers
     page.locator(tid("summary-day")).wait_for()
-    assert not page.locator(tid("dashboard-error")).is_visible()
+    assert not error.is_visible()
     settled(page, s)
-    page.fill(tid("dashboard-token"), "tok-1")
-    page.click(tid("dashboard-open"))
-    page.locator(tid("dashboard-error")).wait_for()
-    no_fleet(page)
 
 
 def test_empty(page, s):                                                      # items 58, 60
@@ -199,7 +206,7 @@ def test_empty(page, s):                                                      # 
 def test_loading_and_failure(page, s):                                               # item 60
     fill(s)
     held = []
-    page.route(re.compile("/(summary|exposures)"), held.append)
+    page.route(re.compile("/(summary|exposures)"), lambda route: held.append(route))
     page.fill(tid("dashboard-token"), OPS)
     page.click(tid("dashboard-open"))
     page.wait_for_timeout(300)
@@ -222,7 +229,7 @@ def test_late_answer_of_an_earlier_filter(page, s):                             
     opened(page)
     settled(page, s)
     held = []
-    page.route(re.compile("ecosystem=wren"), held.append)
+    page.route(re.compile("ecosystem=wren"), lambda route: held.append(route))
     page.select_option(tid("exposures-ecosystem"), "wren")
     page.wait_for_timeout(200)
     page.select_option(tid("exposures-ecosystem"), "heron")
