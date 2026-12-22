@@ -32,12 +32,40 @@ class TestPlanner(unittest.TestCase):
             })
 
         first, *rest = make_upgrades(state, 0, 1)
-        self.assertEqual(first, {"deployment_id": "b", "package": "lib", "version": "1.9.0"})
+        self.assertEqual(first, {"deployment_id": "b", "ecosystem": "plain", "package": "lib", "version": "1.9.0"})
         self.assertEqual(rest, [])
         self.assertEqual(make_upgrades(state, 0, 1000), [
-            first, {"deployment_id": "c", "package": "lib", "version": "1.9.0"},
+            first, {"deployment_id": "c", "ecosystem": "plain", "package": "lib", "version": "1.9.0"},
         ])
-        self.assertEqual(state.packages["b"]["lib"], "1.0.0")
+        self.assertEqual(state.packages["b"][("plain", "lib")], "1.0.0")
+
+    def test_paid_slot_can_include_a_safe_upgrade_without_an_open_exposure(self):
+        state = State({
+            "teams": [{"team_id": "t", "token": "t"}],
+            "deployments": [
+                {"deployment_id": dep, "team_id": "t", "criticality": 3, "windows": [0]}
+                for dep in ("a", "b", "frozen")
+            ],
+            "feed_token": "f", "scanner_token": "s", "ops_token": "o",
+        })
+        package = {"ecosystem": "heron", "package": "lib"}
+        for release in ("1", "2", "3"):
+            self.apply(state, "release", None, dict(package, version=release, day=0))
+        for dep, version in (("a", "1"), ("b", "2"), ("frozen", "2")):
+            self.apply(state, "scan", dep, {"day": 0, "packages": [dict(package, version=version)]})
+        self.apply(state, "advisory", None, dict(
+            package, advisory_id="A", day=0, severity=95, likelihood=200,
+            ranges=[{"introduced": None, "fixed": "2"}],
+        ))
+        freeze = {"deployment_id": "frozen", "from": 0, "until": 0, "day": 0}
+        _, reply = state.prepare("freeze", None, freeze, ("ops", ""))
+        state.apply("freeze", None, freeze, reply)
+
+        self.assertEqual(make_upgrades(state, 0, 1), [
+            dict(package, deployment_id="a", version="3"),
+            dict(package, deployment_id="b", version="3"),
+        ])
+
 
     @staticmethod
     def apply(state, operation, target, body):

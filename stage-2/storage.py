@@ -10,7 +10,8 @@ from state import EMPTY_RESET, State
 from validation import APIError, require, reset
 
 
-FORMAT = "exposure-stage-1/journal/1"
+STAGE_1_FORMAT = "exposure-stage-1/journal/1"
+FORMAT = "exposure-stage-2/journal/1"
 
 
 def encode(value):
@@ -49,8 +50,8 @@ def restore(initial, events):
     return state
 
 
-def export_document(initial, events):
-    contents = {"format": FORMAT, "reset": initial, "journal": events}
+def export_document(initial, events, format_name=FORMAT):
+    contents = {"format": format_name, "reset": initial, "journal": events}
     checksum = hashlib.sha256(encode(contents).encode()).hexdigest()
     return dict(contents, checksum=checksum)
 
@@ -59,10 +60,11 @@ def read_document(document):
     try:
         require(type(document) is dict and document.keys() == {"format", "reset", "journal", "checksum"})
         initial, events = document["reset"], document["journal"]
-        require(document["format"] == FORMAT and type(events) is list)
+        format_name = document["format"]
+        require(format_name in (FORMAT, STAGE_1_FORMAT) and type(events) is list)
         checksum = document["checksum"]
         require(type(checksum) is str and checksum.isascii())
-        require(hmac.compare_digest(checksum, export_document(initial, events)["checksum"]))
+        require(hmac.compare_digest(checksum, export_document(initial, events, format_name)["checksum"]))
         if initial != EMPTY_RESET:
             reset(initial)
         candidate = restore(initial, events)

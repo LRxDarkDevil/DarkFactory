@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from validation import version_number
+from package_versions import package_key, version_key
 
 
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
@@ -19,9 +19,9 @@ def open_exposure(day, severity):
     return Exposure(day, day + allowance)
 
 
-def compile_ranges(ranges):
+def compile_ranges(ecosystem, ranges):
     return tuple(
-        tuple(None if interval[bound] is None else version_number(interval[bound])
+        tuple(None if interval[bound] is None else version_key(ecosystem, interval[bound])
               for bound in ("introduced", "fixed"))
         for interval in ranges
     )
@@ -36,6 +36,7 @@ def row(deployment_id, advisory, version, exposure, day):
     return {
         "deployment_id": deployment_id,
         "advisory_id": advisory["advisory_id"],
+        "ecosystem": advisory["ecosystem"],
         "package": advisory["package"],
         "version": version,
         "opened_day": exposure.opened_day,
@@ -55,7 +56,7 @@ class ExposureIndex:
     def matching(self, package, version):
         package_matches = self.matches.setdefault(package, {})
         if version not in package_matches:
-            number = version_number(version)
+            number = version_key(package[0], version)
             package_matches[version] = {
                 aid for aid in self.by_package.get(package, ())
                 if contains(self.ranges[aid], number)
@@ -64,15 +65,15 @@ class ExposureIndex:
 
     def publish(self, advisory, installations):
         aid = advisory["advisory_id"]
-        package = advisory["package"]
-        ranges = compile_ranges(advisory["ranges"])
+        package = package_key(advisory)
+        ranges = compile_ranges(package[0], advisory["ranges"])
         self.ranges[aid] = ranges
         self.by_package.setdefault(package, []).append(aid)
         self.matches.pop(package, None)
         exposure = open_exposure(advisory["published_day"], advisory["severity"])
         opened = []
         for dep, version in installations:
-            if contains(ranges, version_number(version)):
+            if contains(ranges, version_key(package[0], version)):
                 self.by_deployment[dep][aid] = exposure
                 opened.append(dep)
         return exposure, opened
