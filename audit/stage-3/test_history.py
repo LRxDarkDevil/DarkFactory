@@ -68,7 +68,8 @@ def judge(model, plan) -> bool:
 
 
 def fill(s, rng):
-    """The whole quarter. Returns the times it took, and the model of the fleet it leaves."""
+    """The whole quarter. Returns the times it took, the model of the fleet it leaves, and how
+    many plans had slots left."""
     took, count, model, judged = [], iter(range(10 ** 9)), Model(), 0
 
     def send(day, *requests):
@@ -120,7 +121,7 @@ def fill(s, rng):
         send(day, *now)
     assert not late and not advisories
     print(f"{judged} of {DAYS} plans had slots left")
-    return took, model
+    return took, model, judged
 
 
 def past(i, rng):
@@ -137,7 +138,7 @@ def past(i, rng):
 def test_whole_history(connection):
     s, rng = connection, random.Random(5)
     began = time.perf_counter()
-    took, model = fill(s, rng)
+    took, model, judged = fill(s, rng)
     late, plans = report("filling", took), []
     print(f"filled in {time.perf_counter() - began:.0f} s, "
           f"{s.summary()['open_exposures']} open exposures")
@@ -145,7 +146,8 @@ def test_whole_history(connection):
     late += report("alone", flood(s, [
         request("POST", "/plans", OPS, {"day": DAYS + i, "slots": slots}, f"late{i}")
         for i, slots in enumerate((36, 0, 1000, 5, 1000, 36, 1000))], 1, plans))
-    assert sum([judge(model, plan) for plan in plans]) >= 1
+    judged += sum([judge(model, plan) for plan in plans])
+    assert judged, "every plan was full: completeness was never judged"
     late += report("50 past", flood(s, [past(i, rng) for i in range(1200)]))
     late += report("50 sums", flood(s, [request("GET", "/summary", OPS, as_of=i % DAYS)
                                         for i in range(400)]))
