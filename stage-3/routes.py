@@ -57,7 +57,7 @@ def exposure_args(state, caller, query):
     dep = values.get("deployment_id", [None])[0]
     if dep is not None:
         state.deployment(dep, caller)
-    require(values.keys() <= {"deployment_id", "limit", "after", "ecosystem"})
+    require(values.keys() <= {"deployment_id", "limit", "after", "ecosystem", "as_of"})
     require(all(len(group) == 1 for group in values.values()))
 
     limit_text = values.get("limit", ["100"])[0]
@@ -69,7 +69,19 @@ def exposure_args(state, caller, query):
         require(len(parts) == 2)
         after = tuple(matching(part, ID) for part in parts)
     kind = ecosystem(values["ecosystem"][0]) if "ecosystem" in values else None
-    return dep, limit, after, kind
+    return dep, limit, after, kind, requested_day(state, values)
+
+
+def requested_day(state, values):
+    if "as_of" not in values:
+        return state.day
+    days = values["as_of"]
+    require(len(days) == 1 and re.fullmatch(r"[0-9]+", days[0]))
+    return integer(int(days[0]), state.history_floor, state.day)
+
+
+def historical_day(state, query):
+    return requested_day(state, parse_qs(query, keep_blank_values=True))
 
 
 def issue(status, code, message):

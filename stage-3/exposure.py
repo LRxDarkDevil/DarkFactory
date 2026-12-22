@@ -1,6 +1,8 @@
 """Exposure membership, lifecycle and risk."""
 
-from dataclasses import dataclass
+from array import array
+from bisect import bisect_right
+from dataclasses import dataclass, field
 
 from package_versions import package_key, version_key
 
@@ -32,36 +34,64 @@ def contains(compiled, version):
                for start, end in compiled)
 
 
-def row(deployment_id, advisory, version, exposure, day):
+def row(deployment_id, advisory, version, exposure, day, via):
     return {
         "deployment_id": deployment_id,
         "advisory_id": advisory["advisory_id"],
         "ecosystem": advisory["ecosystem"],
         "package": advisory["package"],
         "version": version,
+        "via": via,
         "opened_day": exposure.opened_day,
         "fix_by": exposure.fix_by,
-        "exploited": advisory["exploited_day"] is not None,
+        "exploited": advisory["exploited_day"] is not None and advisory["exploited_day"] <= day,
         "overdue": day > exposure.fix_by,
     }
+
+
+@dataclass(slots=True)
+class ClosedIntervals:
+    opened: array = field(default_factory=lambda: array("I"))
+    closed: array = field(default_factory=lambda: array("I"))
 
 
 class ExposureIndex:
     def __init__(self, deployments):
         self.by_deployment = {dep: {} for dep in deployments}
+        self.closed = {dep: {} for dep in deployments}
+        self.days = [0]
+        self.ordinals = {0: 0}
         self.by_package = {}
         self.ranges = {}
         self.matches = {}
 
+    def advance(self, day):
+        if day != self.days[-1]:
+            self.ordinals[day] = len(self.days)
+            self.days.append(day)
+
+    def at(self, deployment, advisory, day, severity):
+        current = self.by_deployment[deployment].get(advisory)
+        if current is not None and current.opened_day <= day:
+            return current
+        closed = self.closed[deployment].get(advisory)
+        if closed is not None:
+            day_index = bisect_right(self.days, day) - 1
+            index = bisect_right(closed.opened, day_index) - 1
+            if index >= 0 and day_index < closed.closed[index]:
+                return open_exposure(self.days[closed.opened[index]], severity)
+        return None
+
     def matching(self, package, version):
         package_matches = self.matches.setdefault(package, {})
-        if version not in package_matches:
-            number = version_key(package[0], version)
-            package_matches[version] = {
+        number = version_key(package[0], version)
+        if number not in package_matches:
+            package_matches[number] = {
                 aid for aid in self.by_package.get(package, ())
                 if contains(self.ranges[aid], number)
             }
-        return package_matches[version]
+        return package_matches[number]
+
 
     def publish(self, advisory, installations):
         aid = advisory["advisory_id"]
@@ -89,42 +119,13 @@ class ExposureIndex:
             previous = self.matching(package, old_version) if old_version else set()
             following = self.matching(package, new_version) if new_version else set()
             for aid in previous - following:
-                closed[aid] = current.pop(aid)
+                exposure = closed[aid] = current.pop(aid)
+                timeline = self.closed[dep].get(aid)
+                if timeline is None:
+                    timeline = self.closed[dep][aid] = ClosedIntervals()
+                timeline.opened.append(self.ordinals[exposure.opened_day])
+                timeline.closed.append(self.ordinals[day])
             for aid in following - previous:
                 exposure = open_exposure(day, advisories[aid]["severity"])
                 current[aid] = opened[aid] = exposure
         return opened, closed
-
-
-class RiskIndex:
-    """Group open exposures by advisory and deadline for fleet summaries."""
-
-    def __init__(self):
-        self.buckets = {}
-
-    def adjust(self, aid, exposure, count, criticality):
-        due = exposure.fix_by
-        deadlines = self.buckets.setdefault(aid, {})
-        previous_count, previous_criticality = deadlines.get(due, (0, 0))
-        total = previous_count + count
-        if total:
-            deadlines[due] = (total, previous_criticality + criticality)
-        else:
-            del deadlines[due]
-
-    def summary(self, advisories, day):
-        exposure_count = overdue = exploited_open = risk = 0
-        for aid, deadlines in self.buckets.items():
-            advisory = advisories[aid]
-            exploited = advisory["exploited_day"] is not None
-            weight = advisory["severity"] * (10 if exploited else 1)
-            for due, (count, criticality) in deadlines.items():
-                exposure_count += count
-                late = day > due
-                if late:
-                    overdue += count
-                if exploited:
-                    exploited_open += count
-                risk += criticality * weight * (5 if late else 1)
-        return {"day": day, "open_exposures": exposure_count, "overdue": overdue,
-                "exploited_open": exploited_open, "risk": risk}

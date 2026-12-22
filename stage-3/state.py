@@ -1,9 +1,9 @@
 """In-memory operational state rebuilt from the committed journal."""
 
 from collections import defaultdict
-from functools import cached_property
-
-from exposure import ExposureIndex, RiskIndex, row
+from dependencies import Dependencies
+from exposure import ExposureIndex, row
+from history import RiskHistory, at
 from planner import make_upgrades
 from validation import APIError
 from package_versions import describe_package, package_key, version_key
@@ -18,8 +18,9 @@ def conflict(code, message):
 
 
 class State:
-    def __init__(self, initial):
+    def __init__(self, initial, history_floor=0):
         self.initial = initial
+        self.history_floor = history_floor
         self.day = 0
         self.teams = {item["team_id"] for item in initial["teams"]}
         self.tokens = {initial[f"{role}_token"]: (role, "")
@@ -32,13 +33,16 @@ class State:
             item["deployment_id"]: dict(item, packages=[], last_scan_day=None)
             for item in initial["deployments"]
         }
+        self.deployment_history = {dep: [(0, record)] for dep, record in self.deployments.items()}
         self.packages = {dep: {} for dep in self.deployments}
+        self.dependencies = Dependencies()
         self.releases = defaultdict(dict)
         self.yanks = defaultdict(set)
         self.freezes = defaultdict(list)
         self.advisories = {}
+        self.advisories_by_ecosystem = defaultdict(set)
         self.exposures = ExposureIndex(self.deployments)
-        self.risk = RiskIndex()
+        self.risk = RiskHistory()
         self.plans = {}
         self.replies = {}
 
@@ -64,7 +68,7 @@ class State:
             if operation == "release":
                 if original is not None:
                     conflict("already_released", "Package version already released")
-                return 201, {"release": describe_package(body)}
+                return 201, {"release": dict(describe_package(body), requires=body.get("requires", []))}
             if original is None:
                 conflict("unknown_release", "Version has not been released")
             if version in self.yanks.get(package, ()):
@@ -115,27 +119,44 @@ class State:
         record = reply["deployment"]
         return dict(record, packages=list(map(describe_package, record["packages"])))
 
+    def remember_deployment(self, deployment, reply):
+        record = self.deployment_record(reply)
+        self.deployments[deployment] = record
+        changes = self.deployment_history[deployment]
+        if changes[-1][0] == self.day:
+            changes[-1] = (self.day, record)
+        else:
+            changes.append((self.day, record))
+
+    def deployment_at(self, deployment, day):
+        return self.deployments[deployment] if day == self.day else at(self.deployment_history[deployment], day)
+
     def apply(self, operation, target, body, reply):
         self.day = body["day"]
-        self.__dict__.pop("summary", None)
+        self.risk.advance(self.day)
+        self.exposures.advance(self.day)
         if operation in ("release", "yank"):
             package = package_key(body)
             version = version_key(package[0], body["version"])
             if operation == "release":
                 self.releases[package][version] = body["version"]
+                self.dependencies.publish(body, version)
             else:
                 self.yanks[package].add(version)
         elif operation == "advisory":
             record = describe_package(reply["advisory"])
             self.advisories[record["advisory_id"]] = record
             package = package_key(record)
+            self.advisories_by_ecosystem[package[0]].add(record["advisory_id"])
             installations = ((dep, packages[package]) for dep, packages in self.packages.items()
                              if package in packages)
             exposure, opened = self.exposures.publish(record, installations)
             for dep in opened:
-                self.risk.adjust(record["advisory_id"], exposure, 1, self.deployments[dep]["criticality"])
+                self.risk.adjust(record, exposure, 1, self.deployments[dep]["criticality"])
         elif operation == "exploited":
-            self.advisories[target] = describe_package(reply["advisory"])
+            record = describe_package(reply["advisory"])
+            self.advisories[target] = record
+            self.risk.exploit(record)
         elif operation == "scan":
             new = {package_key(item): item["version"] for item in body["packages"]}
             opened, closed = self.exposures.scan(
@@ -143,18 +164,18 @@ class State:
             )
             criticality = self.deployments[target]["criticality"]
             for aid, exposure in opened.items():
-                self.risk.adjust(aid, exposure, 1, criticality)
+                self.risk.adjust(self.advisories[aid], exposure, 1, criticality)
             for aid, exposure in closed.items():
-                self.risk.adjust(aid, exposure, -1, -criticality)
+                self.risk.adjust(self.advisories[aid], exposure, -1, -criticality)
             self.packages[target] = new
-            self.deployments[target] = self.deployment_record(reply)
+            self.remember_deployment(target, reply)
         elif operation == "change":
             if "criticality" in body:
                 change = body["criticality"] - self.deployments[target]["criticality"]
                 if change:
                     for aid, exposure in self.exposures.by_deployment[target].items():
-                        self.risk.adjust(aid, exposure, 0, change)
-            self.deployments[target] = self.deployment_record(reply)
+                        self.risk.adjust(self.advisories[aid], exposure, 0, change)
+            self.remember_deployment(target, reply)
         elif operation == "token":
             caller = ("team", body["team_id"]) if "team_id" in body else (body["role"], "")
             old_token = self.current_tokens[caller]
@@ -169,27 +190,46 @@ class State:
             plan = reply["plan"]
             self.plans[self.day] = dict(plan, upgrades=list(map(describe_package, plan["upgrades"])))
 
-    def exposure_page(self, caller, dep, limit, after, ecosystem):
+    def exposure_page(self, caller, dep, limit, after, ecosystem, day):
         deployments = [dep] if dep is not None else sorted(self.deployments)
         result = []
-        for deployment_id in deployments:
-            if after is not None and deployment_id < after[0]:
+        current_day = day == self.day
+        allowed = None if ecosystem is None else self.advisories_by_ecosystem.get(ecosystem, set())
+        visible = None if current_day else {
+            aid for aid, advisory in self.advisories.items() if advisory["published_day"] <= day
+        }
+        if allowed == set() or visible == set():
+            return {"exposures": result, "has_more": False}
+        for deployment in deployments:
+            if after is not None and deployment < after[0]:
                 continue
-            if caller[0] == "team" and self.deployments[deployment_id]["team_id"] != caller[1]:
+            if caller[0] == "team" and self.deployments[deployment]["team_id"] != caller[1]:
                 continue
-            exposures = self.exposures.by_deployment[deployment_id]
-            for aid in sorted(exposures):
-                if after is not None and (deployment_id, aid) <= after:
+            record = self.deployment_at(deployment, day)
+            if current_day:
+                packages = self.packages[deployment]
+                current = self.exposures.by_deployment[deployment]
+                keys = current.keys() if allowed is None else current.keys() & allowed
+            else:
+                packages = {package_key(item): item["version"] for item in record["packages"]}
+                keys = set()
+                for package, version in packages.items():
+                    if ecosystem is None or package[0] == ecosystem:
+                        keys.update(self.exposures.matching(package, version))
+                keys.intersection_update(visible)
+            via = None
+            for aid in sorted(keys):
+                if after is not None and (deployment, aid) <= after:
                     continue
                 advisory = self.advisories[aid]
-                if ecosystem is not None and ecosystem != advisory["ecosystem"]:
+                exposure = (current[aid] if current_day
+                            else self.exposures.at(deployment, aid, day, advisory["severity"]))
+                if exposure is None:
                     continue
                 if len(result) == limit:
                     return {"exposures": result, "has_more": True}
-                version = self.packages[deployment_id][package_key(advisory)]
-                result.append(row(deployment_id, advisory, version, exposures[aid], self.day))
+                package = package_key(advisory)
+                if via is None:
+                    via = self.dependencies.via(record)
+                result.append(row(deployment, advisory, packages[package], exposure, day, via[package]))
         return {"exposures": result, "has_more": False}
-
-    @cached_property
-    def summary(self):
-        return self.risk.summary(self.advisories, self.day)

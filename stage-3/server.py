@@ -1,6 +1,7 @@
-"""ASGI entry point for the Stage 2 service."""
+"""ASGI entry point for the Stage 3 service."""
 
 import asyncio
+import logging
 import os
 import sys
 from concurrent.futures import Future
@@ -82,6 +83,7 @@ class Application:
 
 
 def main():
+    logging.basicConfig(level=logging.INFO)
     sys.set_int_max_str_digits(0)
     database = os.environ.get("EXPOSURE_DATABASE", "exposure.sqlite3")
     port = int(os.environ.get("PORT", "8080"))

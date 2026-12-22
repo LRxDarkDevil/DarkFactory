@@ -5,9 +5,9 @@ from concurrent.futures import Future
 from queue import Empty, SimpleQueue
 from threading import Lock, Thread
 
-from routes import exposure_args, issue, resolve, split
+from routes import exposure_args, historical_day, issue, resolve, split
 from state import State
-from storage import Store, decode, encode, export_document, read_document
+from storage import Store, compact_document, decode, encode, read_document
 from validation import APIError, require, reset, validate
 
 
@@ -15,6 +15,8 @@ class Service:
     def __init__(self, database):
         self.store = Store(database)
         self.lock = Lock()
+        self.read_gate = Lock()
+        self.planning = False
         self.pending = SimpleQueue()
         self.worker = Thread(target=self.process, name="request-journal", daemon=True)
         self.worker.start()
@@ -43,16 +45,37 @@ class Service:
                 batch.pop()
             with self.lock:
                 try:
-                    with self.store.db:
-                        answers = [self.answer(*args) for _, args in batch]
+                    self.commit_batch(batch)
                 except Exception:
                     logging.exception("Request batch failed")
+                    self.store.db.rollback()
                     self.store.reload()
-                    answers = [issue(500, "internal_error", "Request could not be completed")] * len(batch)
-            for (future, _), answer in zip(batch, answers):
-                future.set_result(answer)
+                    for future, _ in batch:
+                        if not future.done():
+                            future.set_result(issue(500, "internal_error", "Request could not be completed"))
             if closing:
                 return
+
+    def commit_batch(self, batch):
+        ready = []
+        for future, args in batch:
+            route = args[0]
+            # Publish preceding writes before planning opens the concurrent read path.
+            if route and route.name == "plan" and ready:
+                self.sync(ready)
+                ready = []
+            ready.append((future, self.answer(*args)))
+        self.sync(ready)
+
+    def sync(self, ready):
+        try:
+            self.store.db.commit()
+        except Exception:
+            self.store.db.rollback()
+            raise
+        for future, result in ready:
+            future.set_result(result)
+
 
     def answer(self, *args):
         try:
@@ -72,12 +95,20 @@ class Service:
                 return 200, {"status": "ok"}
             if route and route.name == "export":
                 with self.lock:
-                    initial, events = self.store.state.initial, self.store.events.copy()
-                return 200, export_document(initial, events)
+                    initial = self.store.state.initial
+                    history_floor = self.store.state.history_floor
+                    events = self.store.events.copy()
+                return 200, compact_document(initial, events, history_floor)
             if route and route.name in ("reset", "import"):
                 return self.replace(route.name, self.parse(raw_body))
+            args = (route, target, method, path, query, headers, raw_body)
+            if method == "GET":
+                # A plan search reads a committed snapshot until it is ready to journal.
+                with self.read_gate:
+                    if self.planning:
+                        return self.answer(*args)
             future = Future()
-            self.pending.put((future, (route, target, method, path, query, headers, raw_body)))
+            self.pending.put((future, args))
             return future
         except APIError as error:
             return error.status, error.body
@@ -119,12 +150,12 @@ class Service:
         name = route.name
         if method == "GET":
             if name == "deployment":
-                return 200, {"deployment": record}
+                return 200, {"deployment": state.deployment_at(target, historical_day(state, query))}
             if name == "read_advisory":
                 return 200, {"advisory": record}
             if name == "exposures":
                 return 200, state.exposure_page(caller, *exposure_args(state, caller, query))
-            return 200, state.summary
+            return 200, state.risk.at(historical_day(state, query))
 
         body = self.parse(raw_body)
         validate(name, body)
@@ -144,7 +175,16 @@ class Service:
             return issue(409, "idempotency_key_reuse", "Key was used for a different request")
 
         try:
-            status, reply = state.prepare(name, target, body, caller)
+            if name == "plan":
+                with self.read_gate:
+                    self.planning = True
+                try:
+                    status, reply = state.prepare(name, target, body, caller)
+                finally:
+                    with self.read_gate:
+                        self.planning = False
+            else:
+                status, reply = state.prepare(name, target, body, caller)
         except APIError as error:
             status, reply = error.status, error.body
         self.store.record((caller, path, key, body, status, reply), encoded_body)
