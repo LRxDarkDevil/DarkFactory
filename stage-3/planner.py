@@ -172,6 +172,7 @@ class Planning:
         self.completion_limit = EXACT_COMPLETION_LIMIT // 4 if slots > 100 else EXACT_COMPLETION_LIMIT
         self.paid = set()
         self.shared_paid = defaultdict(set)
+        self.safe_slots = set()
         self.coverage = {}
         self.cost_models = {}
         self.fleet_costs = {}
@@ -180,7 +181,6 @@ class Planning:
         self.contexts = {}
         self.classes = {}
         self.trees = {}
-        self.bundles = {}
         self.completions = {}
         self.searches_deferred = False
         self.available = {
@@ -245,33 +245,34 @@ class Planning:
         return total * self.available[dep]["criticality"]
 
     def generate(self):
-        speculative = 0
+        pending = defaultdict(list)
+        gains = defaultdict(int)
         for dep, packages in self.open_packages.items():
             for package in packages:
-                targets = self.targets(dep, package)
-                if not targets:
-                    continue
-                if package not in self.related:
-                    for target in targets:
-                        self.offer(dep, {package: target})
-                    continue
-                search = self.context(dep)
-                component = search.component(package)
-                for target in targets:
+                for target in self.targets(dep, package):
                     single = {package: target}
-                    if search.allows(single):
+                    if package not in self.related or self.context(dep).allows(single):
                         self.offer(dep, single)
                         continue
+                    component = self.context(dep).component(package)
                     key = (component, package, target)
-                    if key not in self.bundles:
-                        if speculative >= self.speculative_limit:
-                            self.searches_deferred = True
-                            continue
-                        speculative += 1
-                        self.bundles[key] = search.find(package, (target,), {}, set(), self.slots, max_steps=24)
-                    bundle = self.bundles[key]
-                    if bundle:
-                        self.offer(dep, bundle)
+                    pending[key].append(dep)
+                    if self.slots <= 100:
+                        gains[key] += max(0, self.gain(dep, single))
+
+        if gains:
+            ranked = sorted(pending, key=lambda key: (-gains[key], key))
+        else:
+            ranked = list(pending)
+        self.searches_deferred = len(ranked) > self.speculative_limit
+        for key in ranked[:self.speculative_limit]:
+            _, package, target = key
+            members = pending[key]
+            search = self.context(members[0])
+            bundle = search.find(package, (target,), {}, set(), self.slots, max_steps=24)
+            if bundle:
+                for dep in members:
+                    self.offer(dep, bundle)
 
 
     def offer(self, dep, moves):
@@ -284,7 +285,7 @@ class Planning:
             if package in chosen and version != chosen[package]:
                 return False
         return (not any(package in self.related for package in additions)
-                or self.context(dep).allows(chosen | additions))
+                or self.context(dep).allows_extension(chosen, additions))
 
     def add(self, dep, moves):
         self.chosen[dep].update(moves)
@@ -421,12 +422,13 @@ class Planning:
                     upgrade = {package: target}
                     if self.fits(dep, upgrade):
                         self.add(dep, upgrade)
+                        self.safe_slots.add(slot_key(dep, package, target))
                         break
 
 
     def add_safe_upgrades(self):
         """Use paid shared slots to move compatible installations without opening exposures."""
-        shared = sorted((slot for slot in self.paid if not slot[2]), reverse=True)
+        shared = sorted((slot for slot in self.paid - self.safe_slots if not slot[2]), reverse=True)
         for package, target, _ in shared:
             coverage = self.releases(package)
             mask = coverage.masks[coverage.positions[target]]

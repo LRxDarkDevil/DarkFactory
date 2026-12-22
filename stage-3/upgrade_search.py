@@ -79,6 +79,29 @@ class UpgradeSearch:
         result = self.inspect(moved)
         return result is not None and not result[0]
 
+    def allows_extension(self, fixed, additions):
+        """Check only requirements newly affected by adding to an already valid plan."""
+        changed = additions.keys() - fixed.keys()
+        if not changed:
+            return True
+        final = fixed | additions
+        for package in changed:
+            version = final[package]
+            for requirement in self.catalog.for_version(package, version):
+                other = final.get(requirement.package, self.current.get(requirement.package))
+                if not requirement.holds(other):
+                    return False
+            for source, requirement in self.incoming.get(package, ()):
+                if source not in final and not requirement.holds(version):
+                    return False
+            for source in self.catalog.neighbors.get(package, ()):
+                if source in fixed:
+                    for requirement in self.catalog.for_version(source, fixed[source]):
+                        if requirement.package == package and not requirement.holds(version):
+                            return False
+        return True
+
+
     @staticmethod
     def bounds(versions, requirements):
         first, end = 0, len(versions)
