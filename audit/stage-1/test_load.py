@@ -3,9 +3,11 @@
 `spread` puts the 600 advisories over all packages; `dense` puts them on the 30 packages that
 every deployment runs, which is inside spec §2 and opens up to 180,000 exposures.
 """
+import asyncio
+import json
 import random
 import time
-from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlencode, urlsplit
 
 import pytest
 
@@ -14,14 +16,41 @@ from kit import FEED, OPS, SCANNER
 LIMIT = 1.0
 
 
-def timed(s, method, path, token, body=None, key=None, **params):
-    began = time.perf_counter()
-    status, answer = s.call(method, path, token, body, key, **params)
-    took = time.perf_counter() - began
-    assert status in (200, 201, 204), (path, status, answer)
+def request(method, path, token, body=None, key=None, **params):
+    """A request as bytes, prepared before any clock starts, and the name of its kind."""
+    content = b"" if body is None else json.dumps(body).encode()
+    head = [f"{method} {path}{'?' + urlencode(params) if params else ''} HTTP/1.1", "Host: audit",
+            f"Authorization: Bearer {token}", f"Content-Length: {len(content)}"]
+    head += ["Content-Type: application/json"] if content else []
+    head += [f"Idempotency-Key: {key}"] if key else []
     parts = path.strip("/").split("/")
-    return took, f"{method} {parts[0] if len(parts) < 3 else parts[2]}" + \
-        (" by id" if len(parts) == 2 else ""), answer
+    kind = f"{method} {parts[0] if len(parts) < 3 else parts[2]}" + " by id" * (len(parts) == 2)
+    return "\r\n".join(head).encode() + b"\r\n\r\n" + content, kind
+
+
+def flood(s, requests, width=50):
+    """Send `requests` over `width` kept connections, one in flight on each, with raw sockets:
+    a client this light adds almost nothing to the times. Returns [(seconds, kind)]."""
+    todo, took = iter(requests), []
+    at = urlsplit(s.url)
+
+    async def lane():
+        reader, writer = await asyncio.open_connection(at.hostname, at.port, limit=2 ** 24)
+        for raw, kind in todo:
+            began = time.perf_counter()
+            writer.write(raw)
+            head = await reader.readuntil(b"\r\n\r\n")
+            size = next(int(line.split(b":")[1]) for line in head.split(b"\r\n")
+                        if line.lower().startswith(b"content-length:"))
+            answer = await reader.readexactly(size)
+            took.append((time.perf_counter() - began, kind))
+            assert head[9:12] in (b"200", b"201"), (kind, head[:60], answer[:200])
+        writer.close()
+
+    async def all_lanes():
+        await asyncio.gather(*(lane() for _ in range(width)))
+    asyncio.run(all_lanes())
+    return took
 
 
 def largest(s, dense: bool):
@@ -42,19 +71,18 @@ def largest(s, dense: bool):
                    "ranges": [{"introduced": None, "fixed": f"1.{rng.randrange(4, 29)}.0"}],
                    "severity": rng.randint(5, 100), "likelihood": rng.randint(0, 900), "day": 0}
                   for i in range(600)]
-    took = []
-    with ThreadPoolExecutor(50) as pool:
-        for path, token, bodies in (("/releases", FEED, releases), (None, SCANNER, scans),
-                                    ("/advisories", FEED, advisories)):
-            took += pool.map(lambda b, p=path, t=token: timed(
-                s, "POST", p or b[0], t, b if p else b[1], f"fill-{next(count)}"), bodies)
+    took = flood(s, [request("GET", "/health", "")] * 1000)          # what the client itself costs
+    for path, token, bodies in (("/releases", FEED, releases), (None, SCANNER, scans),
+                                ("/advisories", FEED, advisories)):
+        took += flood(s, [request("POST", path or b[0], token, b if path else b[1],
+                                  f"fill-{next(count)}") for b in bodies])
     return took
 
 
 def report(what, took):
     """Print the worst of each kind of request, and return those over the limit."""
     worst = {}
-    for seconds, kind, _ in took:
+    for seconds, kind in took:
         worst.setdefault(kind, []).append(seconds)
     for kind, all_of in sorted(worst.items()):
         all_of.sort()
@@ -69,38 +97,38 @@ def test_largest(connection, shape):
     late = report("filling", largest(s, shape == "dense"))
     status, total = s.get("/summary")
     print(shape, "open exposures", total["open_exposures"])
-    late += report("alone", [timed(s, "POST", "/plans", OPS, {"day": day, "slots": slots},
-                                   f"p{day}")
-                             for day, slots in ((1, 36), (2, 0), (7, 1000), (8, 1000))])
+    late += report("alone", flood(s, [request("POST", "/plans", OPS, {"day": day, "slots": slots},
+                                            f"p{day}")
+                                    for day, slots in ((1, 36), (2, 0), (7, 1000), (8, 1000))], 1))
 
     def mixed(i):
         kind = i % 10
         if kind == 0:
-            return timed(s, "GET", "/summary", OPS)
+            return request("GET", "/summary", OPS)
         if kind in (1, 2):
-            return timed(s, "GET", "/exposures", OPS, limit=500, after=f"d{i % 300:03}/A")
+            return request("GET", "/exposures", OPS, limit=500, after=f"d{i % 300:03}/A")
         if kind == 3:
-            return timed(s, "GET", "/exposures", f"tok-{i % 20}", limit=500)
+            return request("GET", "/exposures", f"tok-{i % 20}", limit=500)
         if kind in (4, 5):
-            return timed(s, "POST", f"/deployments/d{i % 300:03}/scans", SCANNER, {
+            return request("POST", f"/deployments/d{i % 300:03}/scans", SCANNER, {
                 "day": 9, "packages": [{"package": f"lib{p:03}", "version": f"1.{i % 25}.0"}
                                        for p in range(30)]}, f"m{i}")
         if kind == 6:
-            return timed(s, "GET", f"/deployments/d{i % 300:03}", OPS)
+            return request("GET", f"/deployments/d{i % 300:03}", OPS)
         if kind == 7:
-            return timed(s, "POST", "/releases", FEED, {
+            return request("POST", "/releases", FEED, {
                 "package": f"lib{i % 100:03}", "version": f"2.{i}.0", "day": 9}, f"m{i}")
         if kind == 8:
-            return timed(s, "POST", f"/deployments/d{i % 300:03}/changes", OPS,
+            return request("POST", f"/deployments/d{i % 300:03}/changes", OPS,
                          {"day": 9, "criticality": 1 + i % 5}, f"m{i}")
         if i < 600:
-            return timed(s, "POST", f"/advisories/ADV-{i:04}/exploited", FEED, {"day": 9}, f"m{i}")
-        return timed(s, "GET", f"/advisories/ADV-{i % 600:04}", OPS)
+            return request("POST", f"/advisories/ADV-{i:04}/exploited", FEED, {"day": 9}, f"m{i}")
+        return request("GET", f"/advisories/ADV-{i % 600:04}", OPS)
 
     assert s.release("2.0.0", 9, "lib000")[0] == 201
-    with ThreadPoolExecutor(50) as pool:
-        plan = pool.submit(timed, s, "POST", "/plans", OPS, {"day": 9, "slots": 36}, "p9")
-        late += report("mixed", [*pool.map(mixed, range(1000)), plan.result()])
+    requests = [mixed(i) for i in range(1000)]
+    requests.insert(500, request("POST", "/plans", OPS, {"day": 9, "slots": 36}, "p9"))
+    late += report("mixed", flood(s, requests))
     began = time.perf_counter()
     status, document = s.call("GET", "/_test/export", None)
     print(f"export {time.perf_counter() - began:.2f} s")

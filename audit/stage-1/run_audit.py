@@ -3,7 +3,7 @@
     wsl -d Ubuntu -- /home/hello/dfenv/bin/python run_audit.py COMMIT [--only NAME ...]
 
 Each part has its own containers, held to spec §2, so the parts run side by side. The load
-checks come after them, since they measure time. Logs go to `band-work/checks/audit-COMMIT/`.
+checks come after them, one at a time, since they measure time. Logs go to `band-work/checks/audit-COMMIT/`.
 The shared `RUNNING` folder is held throughout.
 """
 from __future__ import annotations
@@ -109,7 +109,7 @@ def main() -> None:
                            stdout=out, stderr=subprocess.STDOUT)
         print(f"built {commit} in {time.monotonic() - began:.0f} s", flush=True)
         containers, fine = Containers(image), True
-        for group in (SIDE_BY_SIDE, LAST):
+        for group in (SIDE_BY_SIDE, *({name: part} for name, part in LAST.items())):
             parts = {k: v for k, v in group.items() if not args.only or k in args.only}
             fine &= play(parts, containers, logs)
         print("ALL PASSED" if fine else f"FAILED, see {logs}")

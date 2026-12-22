@@ -35,4 +35,6 @@ def other(request):
     url = request.config.getoption("--other-url")
     if not url:
         pytest.skip("needs --other-url")
-    return Service(url)
+    copy = Service(url)
+    copy.reset()
+    return copy
