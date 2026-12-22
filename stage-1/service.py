@@ -1,6 +1,9 @@
 """Serialized operations and the request check order."""
 
-from threading import Lock
+import logging
+from concurrent.futures import Future
+from queue import Empty, SimpleQueue
+from threading import Lock, Thread
 
 from routes import exposure_args, issue, resolve, split
 from state import State
@@ -12,6 +15,50 @@ class Service:
     def __init__(self, database):
         self.store = Store(database)
         self.lock = Lock()
+        self.pending = SimpleQueue()
+        self.worker = Thread(target=self.process, name="request-journal", daemon=True)
+        self.worker.start()
+
+    def close(self):
+        self.pending.put(None)
+        self.worker.join()
+        self.store.db.close()
+
+    def process(self):
+        while (first := self.pending.get()) is not None:
+            batch = [first]
+            # Collect concurrent writes before syncing the journal to disk.
+            try:
+                if first[1][2] == "POST":
+                    batch.append(self.pending.get(timeout=0.0005))
+                while batch[-1] is not None and len(batch) < 50:
+                    batch.append(self.pending.get_nowait())
+                    if batch[-1] is None:
+                        break
+            except Empty:
+                pass
+
+            closing = batch[-1] is None
+            if closing:
+                batch.pop()
+            with self.lock:
+                try:
+                    with self.store.db:
+                        answers = [self.answer(*args) for _, args in batch]
+                except Exception:
+                    logging.exception("Request batch failed")
+                    self.store.reload()
+                    answers = [issue(500, "internal_error", "Request could not be completed")] * len(batch)
+            for (future, _), answer in zip(batch, answers):
+                future.set_result(answer)
+            if closing:
+                return
+
+    def answer(self, *args):
+        try:
+            return self.authorized(*args)
+        except APIError as error:
+            return error.status, error.body
 
     def request(self, method, url, headers, raw_body):
         path, query = split(url)
@@ -25,8 +72,9 @@ class Service:
                 return 200, export_document(initial, events)
             if route and route.name in ("reset", "import"):
                 return self.replace(route.name, self.parse(raw_body))
-            with self.lock:
-                return self.authorized(route, target, method, path, query, headers, raw_body)
+            future = Future()
+            self.pending.put((future, (route, target, method, path, query, headers, raw_body)))
+            return future.result()
         except APIError as error:
             return error.status, error.body
 

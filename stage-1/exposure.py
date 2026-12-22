@@ -70,12 +70,16 @@ class ExposureIndex:
         self.by_package.setdefault(package, []).append(aid)
         self.matches.pop(package, None)
         exposure = open_exposure(advisory["published_day"], advisory["severity"])
+        opened = []
         for dep, version in installations:
             if contains(ranges, version_number(version)):
                 self.by_deployment[dep][aid] = exposure
+                opened.append(dep)
+        return exposure, opened
 
     def scan(self, dep, before, after, advisories, day):
         current = self.by_deployment[dep]
+        opened, closed = {}, {}
         for package in before.keys() | after.keys():
             old_version = before.get(package)
             new_version = after.get(package)
@@ -84,6 +88,42 @@ class ExposureIndex:
             previous = self.matching(package, old_version) if old_version else set()
             following = self.matching(package, new_version) if new_version else set()
             for aid in previous - following:
-                del current[aid]
+                closed[aid] = current.pop(aid)
             for aid in following - previous:
-                current[aid] = open_exposure(day, advisories[aid]["severity"])
+                exposure = open_exposure(day, advisories[aid]["severity"])
+                current[aid] = opened[aid] = exposure
+        return opened, closed
+
+
+class RiskIndex:
+    """Group open exposures by advisory and deadline for fleet summaries."""
+
+    def __init__(self):
+        self.buckets = {}
+
+    def adjust(self, aid, exposure, count, criticality):
+        due = exposure.fix_by
+        deadlines = self.buckets.setdefault(aid, {})
+        previous_count, previous_criticality = deadlines.get(due, (0, 0))
+        total = previous_count + count
+        if total:
+            deadlines[due] = (total, previous_criticality + criticality)
+        else:
+            del deadlines[due]
+
+    def summary(self, advisories, day):
+        exposure_count = overdue = exploited_open = risk = 0
+        for aid, deadlines in self.buckets.items():
+            advisory = advisories[aid]
+            exploited = advisory["exploited_day"] is not None
+            weight = advisory["severity"] * (10 if exploited else 1)
+            for due, (count, criticality) in deadlines.items():
+                exposure_count += count
+                late = day > due
+                if late:
+                    overdue += count
+                if exploited:
+                    exploited_open += count
+                risk += criticality * weight * (5 if late else 1)
+        return {"day": day, "open_exposures": exposure_count, "overdue": overdue,
+                "exploited_open": exploited_open, "risk": risk}

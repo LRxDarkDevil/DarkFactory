@@ -79,8 +79,12 @@ def main():
     sys.set_int_max_str_digits(0)
     database = os.environ.get("EXPOSURE_DATABASE", "exposure.sqlite3")
     port = int(os.environ.get("PORT", "8080"))
-    with Server(("", port), Service(database)) as server:
-        server.serve_forever()
+    service = Service(database)
+    try:
+        with Server(("", port), service) as server:
+            server.serve_forever()
+    finally:
+        service.close()
 
 
 if __name__ == "__main__":

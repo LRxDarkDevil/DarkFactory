@@ -3,7 +3,7 @@
 from collections import defaultdict
 from functools import cached_property
 
-from exposure import ExposureIndex, row
+from exposure import ExposureIndex, RiskIndex, row
 from planner import make_upgrades
 from validation import APIError
 
@@ -35,6 +35,7 @@ class State:
         self.releases = defaultdict(set)
         self.advisories = {}
         self.exposures = ExposureIndex(self.deployments)
+        self.risk = RiskIndex()
         self.plans = {}
         self.replies = {}
 
@@ -101,15 +102,29 @@ class State:
             package = record["package"]
             installations = ((dep, packages[package]) for dep, packages in self.packages.items()
                              if package in packages)
-            self.exposures.publish(record, installations)
+            exposure, opened = self.exposures.publish(record, installations)
+            for dep in opened:
+                self.risk.adjust(record["advisory_id"], exposure, 1, self.deployments[dep]["criticality"])
         elif operation == "exploited":
             self.advisories[target] = reply["advisory"]
         elif operation == "scan":
             new = {item["package"]: item["version"] for item in body["packages"]}
-            self.exposures.scan(target, self.packages[target], new, self.advisories, self.day)
+            opened, closed = self.exposures.scan(
+                target, self.packages[target], new, self.advisories, self.day,
+            )
+            criticality = self.deployments[target]["criticality"]
+            for aid, exposure in opened.items():
+                self.risk.adjust(aid, exposure, 1, criticality)
+            for aid, exposure in closed.items():
+                self.risk.adjust(aid, exposure, -1, -criticality)
             self.packages[target] = new
             self.deployments[target] = reply["deployment"]
         elif operation == "change":
+            if "criticality" in body:
+                change = body["criticality"] - self.deployments[target]["criticality"]
+                if change:
+                    for aid, exposure in self.exposures.by_deployment[target].items():
+                        self.risk.adjust(aid, exposure, 0, change)
             self.deployments[target] = reply["deployment"]
         elif operation == "token":
             caller = ("team", body["team_id"]) if "team_id" in body else (body["role"], "")
@@ -143,18 +158,4 @@ class State:
 
     @cached_property
     def summary(self):
-        exposure_count = overdue = exploited_open = risk = 0
-        weights = {aid: record["severity"] * (10 if record["exploited_day"] is not None else 1)
-                   for aid, record in self.advisories.items()}
-        flags = {aid for aid, record in self.advisories.items()
-                 if record["exploited_day"] is not None}
-        for dep, exposures in self.exposures.by_deployment.items():
-            exposure_count += len(exposures)
-            criticality = self.deployments[dep]["criticality"]
-            for aid, exposure in exposures.items():
-                late = self.day > exposure.fix_by
-                overdue += late
-                exploited_open += aid in flags
-                risk += criticality * weights[aid] * (5 if late else 1)
-        return {"day": self.day, "open_exposures": exposure_count, "overdue": overdue,
-                "exploited_open": exploited_open, "risk": risk}
+        return self.risk.summary(self.advisories, self.day)

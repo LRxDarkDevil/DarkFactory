@@ -28,7 +28,7 @@ class TestService(unittest.TestCase):
 
     def open(self):
         self.service = Service(self.path)
-        self.addCleanup(self.service.store.db.close)
+        self.addCleanup(self.service.close)
 
     def call(self, method, path, token="", body=None, key=None):
         headers = {"Authorization": f"Bearer {token}"} if token else {}

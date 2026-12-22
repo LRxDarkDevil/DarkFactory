@@ -79,14 +79,16 @@ class Store:
         with self.db:
             self.db.execute("CREATE TABLE IF NOT EXISTS configuration (id INTEGER PRIMARY KEY, body TEXT)")
             self.db.execute("CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY, event TEXT)")
+        self.reload()
+
+    def reload(self):
         row = self.db.execute("SELECT body FROM configuration WHERE id=1").fetchone()
         initial = decode(row[0]) if row else EMPTY_RESET
         self.events = [decode(event) for event, in self.db.execute("SELECT event FROM journal ORDER BY id")]
         self.state = restore(initial, self.events)
 
     def record(self, event, encoded_body):
-        with self.db:
-            self.db.execute("INSERT INTO journal (event) VALUES (?)", (encode(event),))
+        self.db.execute("INSERT INTO journal (event) VALUES (?)", (encode(event),))
         replay(self.state, event, encoded_body)
         self.events.append(event)
 
