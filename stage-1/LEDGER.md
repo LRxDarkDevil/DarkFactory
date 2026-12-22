@@ -43,4 +43,4 @@ Owner is the seat that builds the item. The auditor verifies every item. § is t
 
 ## Rulings
 
-None yet.
+1. Items 13 and 33: a request refused at the token, permission, path id or body step of §4 never reaches the key step, so its key stays unused, and a corrected request with that key is fresh. Every answer from `stale_time` onward, success or refusal, is remembered and replayed. An unknown team named in a `POST /tokens` body is found at the state step, so that 404 is remembered.
