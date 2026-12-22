@@ -78,6 +78,18 @@ function render(summary, page, ecosystem) {
     : 'There are no advisories affecting the fleet.';
 }
 
+function showTokenError() {
+  operationsToken = '';
+  tokenError.textContent = 'This token cannot open the fleet. Enter a valid operations token.';
+  tokenError.hidden = false;
+  input.setAttribute('aria-invalid', 'true');
+  input.setAttribute('aria-describedby', 'dashboard-error');
+  announcements.textContent = '';
+  fleet.hidden = true;
+  waiting.hidden = true;
+  input.focus();
+}
+
 async function readFleet(token) {
   activeRequest?.abort();
   const request = new AbortController();
@@ -102,22 +114,26 @@ async function readFleet(token) {
   open.textContent = 'Opening…';
 
   try {
-    const options = { headers: { Authorization: 'Bearer ' + token }, signal: request.signal,
-                      cache: 'no-store' };
+    if (!token) {
+      showTokenError();
+      return;
+    }
+    let headers;
+    try {
+      headers = new Headers({ Authorization: 'Bearer ' + token });
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      showTokenError();
+      return;
+    }
+    const options = { headers, signal: request.signal, cache: 'no-store' };
     const responses = await Promise.all([
       fetch('/summary', options),
       fetch('/exposures?' + params.toString(), options),
     ]);
     if (request !== activeRequest) return;
     if (responses.some((response) => response.status === 401 || response.status === 403)) {
-      operationsToken = '';
-      tokenError.textContent = 'This token cannot open the fleet. Enter a valid operations token.';
-      tokenError.hidden = false;
-      input.setAttribute('aria-invalid', 'true');
-      input.setAttribute('aria-describedby', 'dashboard-error');
-      fleet.hidden = true;
-      waiting.hidden = true;
-      input.focus();
+      showTokenError();
       return;
     }
     if (responses.some((response) => !response.ok)) throw new Error('Fleet request failed');
@@ -145,7 +161,7 @@ async function readFleet(token) {
 
 form.addEventListener('submit', (event) => {
   event.preventDefault();
-  if (input.value) readFleet(input.value);
+  readFleet(input.value);
 });
 refresh.addEventListener('click', () => {
   if (operationsToken) readFleet(operationsToken);
