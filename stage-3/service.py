@@ -1,0 +1,151 @@
+"""Serialized operations and the request check order."""
+
+import logging
+from concurrent.futures import Future
+from queue import Empty, SimpleQueue
+from threading import Lock, Thread
+
+from routes import exposure_args, issue, resolve, split
+from state import State
+from storage import Store, decode, encode, export_document, read_document
+from validation import APIError, require, reset, validate
+
+
+class Service:
+    def __init__(self, database):
+        self.store = Store(database)
+        self.lock = Lock()
+        self.pending = SimpleQueue()
+        self.worker = Thread(target=self.process, name="request-journal", daemon=True)
+        self.worker.start()
+
+    def close(self):
+        self.pending.put(None)
+        self.worker.join()
+        self.store.db.close()
+
+    def process(self):
+        while (first := self.pending.get()) is not None:
+            batch = [first]
+            # Collect concurrent writes before syncing the journal to disk.
+            try:
+                if first[1][2] == "POST":
+                    batch.append(self.pending.get(timeout=0.0005))
+                while batch[-1] is not None and len(batch) < 50:
+                    batch.append(self.pending.get_nowait())
+                    if batch[-1] is None:
+                        break
+            except Empty:
+                pass
+
+            closing = batch[-1] is None
+            if closing:
+                batch.pop()
+            with self.lock:
+                try:
+                    with self.store.db:
+                        answers = [self.answer(*args) for _, args in batch]
+                except Exception:
+                    logging.exception("Request batch failed")
+                    self.store.reload()
+                    answers = [issue(500, "internal_error", "Request could not be completed")] * len(batch)
+            for (future, _), answer in zip(batch, answers):
+                future.set_result(answer)
+            if closing:
+                return
+
+    def answer(self, *args):
+        try:
+            return self.authorized(*args)
+        except APIError as error:
+            return error.status, error.body
+
+    def request(self, method, url, headers, raw_body):
+        reply = self.dispatch(method, url, headers, raw_body)
+        return reply.result() if isinstance(reply, Future) else reply
+
+    def dispatch(self, method, url, headers, raw_body):
+        path, query = split(url)
+        route, target = resolve(method, path)
+        try:
+            if route and route.name == "health":
+                return 200, {"status": "ok"}
+            if route and route.name == "export":
+                with self.lock:
+                    initial, events = self.store.state.initial, self.store.events.copy()
+                return 200, export_document(initial, events)
+            if route and route.name in ("reset", "import"):
+                return self.replace(route.name, self.parse(raw_body))
+            future = Future()
+            self.pending.put((future, (route, target, method, path, query, headers, raw_body)))
+            return future
+        except APIError as error:
+            return error.status, error.body
+
+    @staticmethod
+    def parse(raw_body):
+        try:
+            return decode(raw_body)
+        except (ValueError, TypeError, RecursionError):
+            raise APIError(422, "validation_failed", "Malformed JSON body") from None
+
+    def replace(self, operation, body):
+        if operation == "reset":
+            reset(body)
+            state, events = State(body), []
+        else:
+            state, events = read_document(body)
+        with self.lock:
+            self.store.replace(state, events)
+        return 204, None
+
+    def authorized(self, route, target, method, path, query, headers, raw_body):
+        state = self.store.state
+        authorization = headers.get("Authorization", "")
+        scheme, sep, token = authorization.partition(" ")
+        caller = state.tokens.get(token) if sep and scheme.lower() == "bearer" else None
+        if caller is None:
+            return issue(401, "unauthenticated", "A valid bearer token is required")
+        if route is None:
+            return issue(404, "not_found", "Route not found")
+        if caller[0] not in route.roles:
+            return issue(403, "forbidden", "Caller is not permitted to use this route")
+
+        if route.resource == "deployment":
+            record = state.deployment(target, caller)
+        elif route.resource == "advisory":
+            record = state.advisory(target)
+
+        name = route.name
+        if method == "GET":
+            if name == "deployment":
+                return 200, {"deployment": record}
+            if name == "read_advisory":
+                return 200, {"advisory": record}
+            if name == "exposures":
+                return 200, state.exposure_page(caller, *exposure_args(state, caller, query))
+            return 200, state.summary
+
+        body = self.parse(raw_body)
+        validate(name, body)
+        key = headers.get("Idempotency-Key")
+        require(type(key) is str and 1 <= len(key) <= 200,
+                "Idempotency-Key must have 1 to 200 characters")
+        if target is not None:
+            parts = path.split("/")
+            parts[2] = target
+            path = "/".join(parts)
+        encoded_body = encode(body)
+        previous = state.replies.get((caller, key))
+        if previous is not None:
+            original_path, original_body, status, reply = previous
+            if path == original_path and encoded_body == original_body:
+                return status, reply
+            return issue(409, "idempotency_key_reuse", "Key was used for a different request")
+
+        try:
+            status, reply = state.prepare(name, target, body, caller)
+        except APIError as error:
+            status, reply = error.status, error.body
+        self.store.record((caller, path, key, body, status, reply), encoded_body)
+        return status, reply
