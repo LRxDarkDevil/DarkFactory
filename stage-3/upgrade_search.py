@@ -11,9 +11,11 @@ def slot_key(deployment, package, version):
 
 
 class UpgradeSearch:
-    def __init__(self, state, deployment, released):
+    def __init__(self, state, deployment, released, classes=None):
         self.deployment = deployment
         self.catalog = state.dependencies
+        self.classes = {} if classes is None else classes
+        self.components = {}
         self.current = {package: version_key(package[0], version)
                         for package, version in state.packages[deployment].items()}
         self.options = {}
@@ -23,6 +25,29 @@ class UpgradeSearch:
             self.options[package] = versions[bisect_right(versions, version):]
             for requirement in self.catalog.for_version(package, version):
                 self.incoming[requirement.package].append((package, requirement))
+
+    def component(self, package):
+        if package not in self.components:
+            frontier = [package]
+            reached = {package}
+            while frontier:
+                source = frontier.pop()
+                for target in self.catalog.neighbors.get(source, ()):
+                    if target in self.current and target not in reached:
+                        reached.add(target)
+                        frontier.append(target)
+            signature = tuple((member, self.current[member]) for member in sorted(reached))
+            for member in reached:
+                self.components[member] = signature
+        return self.components[package]
+
+    def equivalence(self, package, version, paid):
+        key = (package, version)
+        if key not in self.classes:
+            self.classes[key] = self.catalog.compatibility(package, version)
+        # Equal classes satisfy the same inbound ranges and impose the same outbound ranges.
+        return self.classes[key], slot_key(self.deployment, package, version) in paid
+
 
     def inspect(self, moved):
         """Identify unchanged packages that a partial assignment forces to move."""
@@ -80,8 +105,13 @@ class UpgradeSearch:
             return None
         dead = set()
         moved = dict(fixed)
+        seen = set()
         for target in targets:
-            extra = int(slot_key(self.deployment, package, target) not in paid)
+            equivalent = self.equivalence(package, target, paid)
+            if equivalent in seen:
+                continue
+            seen.add(equivalent)
+            extra = int(not equivalent[1])
             if extra > budget or not self.viable(package, target, moved):
                 continue
             moved[package] = target
@@ -108,8 +138,13 @@ class UpgradeSearch:
             versions = self.options[package]
             first, end = self.bounds(versions, constraints[package])
             available = []
+            seen = set()
             for version in reversed(versions[first:end]):
-                cost = int(slot_key(self.deployment, package, version) not in paid)
+                equivalent = self.equivalence(package, version, paid)
+                if equivalent in seen:
+                    continue
+                seen.add(equivalent)
+                cost = int(not equivalent[1])
                 if cost <= budget and self.viable(package, version, moved):
                     available.append((cost, version))
             if not available:

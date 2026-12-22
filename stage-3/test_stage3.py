@@ -61,6 +61,7 @@ class TestStageThree(unittest.TestCase):
 
     def test_historical_via_spelling_risk_and_day_order(self):
         self.release("lib", "1.0.0")
+        self.release("lib", "1.1.0")
         self.release("api", "1.0.0", ("lib", None, "1.1.0"))
         self.release("worker", "1.0.0", ("api", None, None), ("lib", None, None))
         self.advise(1)
@@ -79,6 +80,12 @@ class TestStageThree(unittest.TestCase):
         self.assertEqual(self.call("GET", "/summary?as_of=10", "ops")[1]["risk"], 22500)
         self.assertEqual(self.call("GET", "/deployments/d?as_of=1", "ops")[1]
                          ["deployment"]["criticality"], 4)
+        self.scan(12, lib="1.1.0")
+        self.scan(13, lib="1.0.0")
+        self.assertEqual(self.call("GET", "/exposures?as_of=12", "ops")[1]["exposures"], [])
+        old = self.call("GET", "/exposures?as_of=11", "ops")[1]["exposures"][0]
+        new = self.call("GET", "/exposures?as_of=13", "ops")[1]["exposures"][0]
+        self.assertEqual((old["opened_day"], new["opened_day"]), (1, 13))
         snapshot = self.call("GET", "/_test/export")[1]
         self.assertEqual(self.call("POST", "/_test/import", body=snapshot), (204, None))
         self.open()

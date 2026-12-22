@@ -4,7 +4,8 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
-from itertools import accumulate
+from itertools import accumulate, islice
+from math import exp
 
 from package_versions import package_key
 from upgrade_search import UpgradeSearch, slot_key
@@ -83,19 +84,30 @@ def release_coverage(state, package):
                     spans, masks, sorted(frontier), preferred, numbers, legal)
 
 
-def score_per_day(advisory):
-    likelihood = advisory["likelihood"] if advisory["exploited_day"] is None else 1000
-    return advisory["severity"] * (1000 + 9 * likelihood)
+def score_per_day(advisory, day, horizon):
+    if advisory["exploited_day"] is not None:
+        return advisory["severity"] * 10000
+
+    # Estimate risk within the planning horizon from the published likelihood
+    # and the time already spent without an exploitation flag.
+    prior = advisory["likelihood"]
+    elapsed = min(1000, day - advisory["published_day"])
+    survival = exp(-elapsed / 14)
+    remaining = prior * survival
+    chance_in_horizon = 1 - exp(-horizon / 24)
+    probability = remaining * chance_in_horizon / (1000 - prior + remaining)
+    return advisory["severity"] * (1000 + round(9000 * probability))
 
 
 class TargetCosts:
     def __init__(self, state, coverage, horizon):
         self.coverage = coverage
         self.horizon = horizon
-        self.risk = {aid: score_per_day(state.advisories[aid]) for aid in coverage.spans}
+        self.risk = {aid: score_per_day(state.advisories[aid], state.day, horizon) for aid in coverage.spans}
         self.base = self.accumulate((aid, weight * horizon) for aid, weight in self.risk.items())
         self.adjusted = {(): self.base}
         self.options = {}
+        self.rankings = {}
 
     def accumulate(self, weights):
         delta = [0] * (len(self.coverage.versions) + 1)
@@ -136,6 +148,15 @@ class TargetCosts:
         self.options[key] = eligible
         return eligible
 
+    def ranked_targets(self, index, costs, exact):
+        coverage = self.coverage
+        key = id(costs)
+        if key not in self.rankings:
+            self.rankings[key] = sorted(coverage.legal, key=lambda i: (costs[i], -i))
+        mask = coverage.masks[index]
+        eligible = (target for target in self.rankings[key]
+                    if target > index and mask & ~coverage.masks[target])
+        return list(eligible if exact else islice(eligible, 5))
 
 class Planning:
     def __init__(self, state, day, slots):
@@ -143,18 +164,22 @@ class Planning:
         self.day = day
         self.slots = slots
         self.paid = set()
+        self.shared_paid = defaultdict(set)
         self.coverage = {}
         self.cost_models = {}
         self.fleet_costs = {}
         self.groups = defaultdict(dict)
         self.chosen = defaultdict(dict)
         self.contexts = {}
+        self.classes = {}
+        self.bundles = {}
+        self.completions = {}
         self.available = {
             dep: record for dep, record in state.deployments.items()
             if day % 7 in record["windows"] and not state.frozen(dep, day)
         }
         self.horizons = {
-            dep: min((window - day) % 7 or 7 for window in record["windows"]) + 8
+            dep: min((window - day) % 7 or 7 for window in record["windows"]) + 14
             for dep, record in self.available.items()
         }
         self.released = {package: sorted(releases.keys() - state.yanks.get(package, set()))
@@ -169,7 +194,7 @@ class Planning:
 
     def context(self, dep):
         if dep not in self.contexts:
-            self.contexts[dep] = UpgradeSearch(self.state, dep, self.released)
+            self.contexts[dep] = UpgradeSearch(self.state, dep, self.released, self.classes)
         return self.contexts[dep]
 
     def releases(self, package):
@@ -194,16 +219,11 @@ class Planning:
         if not coverage.legal or index >= coverage.legal[-1]:
             return []
         costs = self.costs(dep, package)
+        model = self.cost_models[package, self.horizons[dep]]
         if package not in self.related:
-            model = self.cost_models[package, self.horizons[dep]]
             indices = model.choices(index, costs, package[0] == "plain")
         else:
-            mask = coverage.masks[index]
-            indices = [target for target in coverage.legal
-                       if target > index and mask & ~coverage.masks[target]]
-            indices.sort(key=lambda target: (costs[target], -target))
-            if not exact:
-                indices = indices[:5]
+            indices = model.ranked_targets(index, costs, exact)
         return [coverage.numbers[i] for i in indices]
 
     def gain(self, dep, moves):
@@ -226,8 +246,12 @@ class Planning:
                         self.offer(dep, {package: target})
                     continue
                 search = self.context(dep)
+                component = search.component(package)
                 for target in targets:
-                    bundle = search.find(package, (target,), {}, set(), self.slots)
+                    key = (component, package, target)
+                    if key not in self.bundles:
+                        self.bundles[key] = search.find(package, (target,), {}, set(), self.slots)
+                    bundle = self.bundles[key]
                     if bundle:
                         self.offer(dep, bundle)
 
@@ -245,7 +269,10 @@ class Planning:
 
     def add(self, dep, moves):
         self.chosen[dep].update(moves)
-        self.paid.update(slot_key(dep, package, version) for package, version in moves.items())
+        for package, version in moves.items():
+            self.paid.add(slot_key(dep, package, version))
+            if package[0] != "plain":
+                self.shared_paid[package].add(version)
 
 
     def members(self, group):
@@ -304,6 +331,19 @@ class Planning:
                 versions[related] += 1
                 heappush(queue, (float("-inf"), related, versions[related]))
 
+    def find_completion(self, dep, package, targets, room):
+        search = self.context(dep)
+        component = search.component(package)
+        selected = self.chosen[dep]
+        fixed = {member: selected[member] for member, _ in component if member in selected}
+        paid = frozenset((member, version, "") for member, _ in component
+                         for version in self.shared_paid.get(member, ()))
+        key = (component, package, tuple(fixed.items()), paid, room)
+        if key not in self.completions:
+            self.completions[key] = search.find(package, targets, fixed, paid, room)
+        return self.completions[key]
+
+
     def complete(self):
         """Prove no more closing set fits whenever any slots remain."""
         while len(self.paid) < self.slots:
@@ -322,7 +362,7 @@ class Planning:
                     if package not in self.related:
                         self.add(dep, {package: targets[0]})
                         continue
-                    moves = self.context(dep).find(package, targets, fixed, self.paid, room)
+                    moves = self.find_completion(dep, package, targets, room)
                     if moves:
                         self.add(dep, moves)
             if len(self.paid) == prior:

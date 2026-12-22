@@ -40,6 +40,7 @@ class State:
         self.yanks = defaultdict(set)
         self.freezes = defaultdict(list)
         self.advisories = {}
+        self.advisories_by_ecosystem = defaultdict(set)
         self.exposures = ExposureIndex(self.deployments)
         self.risk = RiskHistory()
         self.plans = {}
@@ -133,6 +134,7 @@ class State:
     def apply(self, operation, target, body, reply):
         self.day = body["day"]
         self.risk.advance(self.day)
+        self.exposures.advance(self.day)
         if operation in ("release", "yank"):
             package = package_key(body)
             version = version_key(package[0], body["version"])
@@ -145,6 +147,7 @@ class State:
             record = describe_package(reply["advisory"])
             self.advisories[record["advisory_id"]] = record
             package = package_key(record)
+            self.advisories_by_ecosystem[package[0]].add(record["advisory_id"])
             installations = ((dep, packages[package]) for dep, packages in self.packages.items()
                              if package in packages)
             exposure, opened = self.exposures.publish(record, installations)
@@ -191,34 +194,46 @@ class State:
         deployments = [dep] if dep is not None else sorted(self.deployments)
         result = []
         current_day = day == self.day
+        allowed = None if ecosystem is None else self.advisories_by_ecosystem.get(ecosystem, set())
+        visible = None if current_day else {
+            aid for aid, advisory in self.advisories.items() if advisory["published_day"] <= day
+        }
+        if allowed == set() or visible == set():
+            return {"exposures": result, "has_more": False}
         for deployment in deployments:
             if after is not None and deployment < after[0]:
                 continue
             if caller[0] == "team" and self.deployments[deployment]["team_id"] != caller[1]:
                 continue
-            current = self.exposures.by_deployment[deployment]
-            keys = current.keys() if current_day else current.keys() | self.exposures.closed[deployment].keys()
-            record = packages = via = None
+            record = self.deployment_at(deployment, day)
+            if current_day:
+                packages = self.packages[deployment]
+                current = self.exposures.by_deployment[deployment]
+                keys = current.keys() if allowed is None else current.keys() & allowed
+            else:
+                packages = {package_key(item): item["version"] for item in record["packages"]}
+                keys = set()
+                for package, version in packages.items():
+                    if ecosystem is None or package[0] == ecosystem:
+                        keys.update(self.exposures.matching(package, version))
+                keys.intersection_update(visible)
+            via = None
             for aid in sorted(keys):
                 if after is not None and (deployment, aid) <= after:
                     continue
                 advisory = self.advisories[aid]
-                package = package_key(advisory)
-                if ecosystem is not None and ecosystem != package[0]:
-                    continue
-                exposure = current[aid] if current_day else self.exposures.at(deployment, aid, day)
+                exposure = (current[aid] if current_day
+                            else self.exposures.at(deployment, aid, day, advisory["severity"]))
                 if exposure is None:
                     continue
                 if len(result) == limit:
                     return {"exposures": result, "has_more": True}
-                if record is None:
-                    record = self.deployment_at(deployment, day)
-                    packages = self.packages[deployment] if current_day else {
-                        package_key(item): item["version"] for item in record["packages"]
-                    }
+                package = package_key(advisory)
+                if via is None:
                     via = self.dependencies.via(record)
                 result.append(row(deployment, advisory, packages[package], exposure, day, via[package]))
         return {"exposures": result, "has_more": False}
+
 
     @property
     def summary(self):

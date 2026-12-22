@@ -1,5 +1,7 @@
 """Requirements as published and the top-level paths into each deployment."""
 
+from bisect import bisect_right
+from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -21,6 +23,9 @@ class Requirement:
 class Dependencies:
     def __init__(self):
         self.by_release = {}
+        self.neighbors = defaultdict(set)
+        self.boundaries = defaultdict(set)
+        self.ordered_bounds = {}
         self._via = lru_cache(maxsize=1024)(self._find_via)
 
     def publish(self, record, canonical):
@@ -31,12 +36,25 @@ class Dependencies:
             interval = item["range"]
             start, end = (None if interval[bound] is None else version_key(ecosystem, interval[bound])
                           for bound in ("introduced", "fixed"))
-            requirements.append(Requirement((ecosystem, item["package"]), start, end))
+            target = (ecosystem, item["package"])
+            requirements.append(Requirement(target, start, end))
+            self.neighbors[package].add(target)
+            self.neighbors[target].add(package)
+            bounds = self.boundaries[target]
+            additions = {bound for bound in (start, end) if bound is not None} - bounds
+            if additions:
+                bounds.update(additions)
+                self.ordered_bounds.pop(target, None)
         if requirements:
-            self.by_release[(package, canonical)] = tuple(requirements)
+            self.by_release[(package, canonical)] = tuple(sorted(requirements, key=lambda req: req.package))
 
     def for_version(self, package, version):
         return self.by_release.get((package, version), ())
+
+    def compatibility(self, package, version):
+        if package not in self.ordered_bounds:
+            self.ordered_bounds[package] = sorted(self.boundaries.get(package, ()))
+        return bisect_right(self.ordered_bounds[package], version), self.for_version(package, version)
 
     def via(self, record):
         installed = tuple((package_key(item), version_key(item["ecosystem"], item["version"]))
