@@ -104,8 +104,9 @@ def main() -> None:
         commit = run("git", "-c", "safe.directory=*", "-C", str(WORK / "result"), "rev-parse",
                      "--verify", args.commit + "^{commit}").strip()
         logs = WORK / "checks" / f"audit-{commit[:12]}"
-        shutil.rmtree(logs, ignore_errors=True)
-        logs.mkdir()
+        if not args.only:
+            shutil.rmtree(logs, ignore_errors=True)
+        logs.mkdir(exist_ok=True)
         clone = pathlib.Path("/tmp") / f"audit-clone-{commit[:12]}"
         shutil.rmtree(clone, ignore_errors=True)
         run("git", "-c", "safe.directory=*", "clone", "-q", "--no-checkout",
