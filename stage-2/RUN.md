@@ -1,0 +1,14 @@
+# Run Exposure Stage 2
+
+From this directory, build and start the service with Docker.
+
+```sh
+docker build -t exposure-stage-2 . && docker run --name exposure-stage-2 -e PORT=8080 -p 8080:8080 exposure-stage-2
+```
+
+Check that the service is ready with a GET request to http://localhost:8080/health.
+State is stored in SQLite inside the container. Restart the same container with
+`docker start exposure-stage-2` to keep the state.
+
+To run the unit tests from this directory with Python 3.13 or newer, use
+`python -m unittest discover -p 'test_*.py'`.
