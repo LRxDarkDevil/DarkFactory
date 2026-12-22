@@ -303,3 +303,18 @@ def test_reset(ready):                                                          
     assert code(s.get("/advisories/A1")) == MISSING
     assert s.get("/deployments/d1")[1]["deployment"]["last_scan_day"] is None
     assert s.release("1.0.0", 0, key="again")[0] == 201                 # keys went with the rest
+
+
+def test_ruling_on_keys_of_refusals(ready):                                      # ruling 1
+    """Refused before the key step: the key is unused. An unknown team is found after it."""
+    s = ready
+    path, token, body = REQUESTS["release"]
+    assert code(s.post(path, token, {**body, "version": "9"}, "once")) == INVALID
+    assert s.post(path, token, body, "once")[0] == 201
+    assert code(s.flag("LATER", 5, key="flag")) == MISSING
+    assert s.advise("LATER", 5)[0] == 201
+    assert s.flag("LATER", 5, key="flag")[0] == 200
+    unknown = s.token("given", 5, key="team", team_id="t9")
+    assert code(unknown) == MISSING
+    assert s.token("given", 5, key="team", team_id="t9") == unknown
+    assert code(s.token("given", 5, key="team", team_id="t2")) == REUSED
