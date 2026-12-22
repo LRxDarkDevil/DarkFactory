@@ -50,6 +50,11 @@ def test_smallest_set(seed):
                 sizes = [len(c) for c in every if c.get(package) in targets and len(c) <= most]
                 found = fit.smallest(package, targets, lambda c, most=most: len(c) <= most)
                 assert (found is None) == (not sizes)
+                taken = {(p, at) for p in running for at in fit.newer(p) if rng.random() < 0.2}
+                costs = [sum((p, at) not in taken for p, at in c.items()) for c in every
+                         if c.get(package) in targets]
+                assert fit.exists(package, targets, taken, lambda p, at: (p, at), most) == \
+                    (min(costs, default=99) <= most)
                 if found:
                     assert len(found) == min(sizes) and found in every
                     reached, larger = reached + 1, larger + (len(found) > 1)

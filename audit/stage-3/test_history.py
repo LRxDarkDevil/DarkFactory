@@ -3,15 +3,19 @@ quarter of spec §2, alone and with 50 in flight.
 
 100 packages in four ecosystems, 3,000 releases with up to 10 requirements each, 300
 deployments of 30 packages, 600 advisories, 180 days; every deployment is scanned every third
-day and changed now and then.
+day and changed now and then. The reference model hears the same requests, and every plan is
+judged with an exact search (ruling 6).
 """
 import json
 import random
 import time
 
+import pytest
+
 from kit import FEED, OPS, SCANNER
+from model import Model
 from test_load import flood, named, report, request
-from versions import ECOSYSTEMS
+from versions import ECOSYSTEMS, key
 
 DAYS, DEPLOYMENTS, LINES = 180, 300, 30
 FORM = {"plain": "{}.{}.0", "wren": "{}.{}.0", "heron": "{}.{}", "crane": "{}.{}-1"}
@@ -31,19 +35,64 @@ def requires(package: int, line: int, rng) -> list:
             for peer in rng.sample(peers, min(len(peers), rng.choice((0, 1, 3, 10))))]
 
 
+def judge(model, plan) -> bool:
+    """Rules 3 and 4 for `plan` at full size, on the fleet `model` holds. Returns whether the
+    plan had slots left, so that completeness was judged."""
+    day, fits, taken = plan["day"], {}, set()
+    closers = list(model.closers(day, fits))
+    for up in plan["upgrades"]:
+        where, package = up["deployment_id"], (up["ecosystem"], up["package"])
+        at = key(package[0], up["version"])
+        assert model.open_to_plans(where, day), (day, up)
+        fit = fits[where] = fits.get(where) or model.fit(where)
+        assert at in fit.newer(package) and package not in fit.moved, (day, up)
+        fit.moved[package] = at
+        taken.add(model.slot(where, package, at))
+    assert len(taken) <= plan["slots"], (day, len(taken))
+    for where, fit in fits.items():
+        assert fit.broken(fit.moved) is None, (day, where, fit.broken(fit.moved))
+    if len(taken) == plan["slots"]:
+        return False
+    known = {}
+    for _, where, advisory, package, targets in closers:
+        fit = fits[where]
+        case = (package, tuple(targets), frozenset(fit.running.items()),
+                frozenset(fit.moved.items()), where if package[0] == "plain" else "")
+        if case not in known:
+            known[case] = fit.exists(package, targets, taken,
+                                     lambda p, at, where=where: model.slot(where, p, at),
+                                     plan["slots"] - len(taken))
+        assert not known[case], (day, plan["slots"], len(taken), "a set would close", where,
+                                 advisory)
+    return True
+
+
 def fill(s, rng):
-    """The whole quarter. Returns the times it took."""
-    took, count = [], iter(range(10 ** 9))
+    """The whole quarter. Returns the times it took, and the model of the fleet it leaves."""
+    took, count, model, judged = [], iter(range(10 ** 9)), Model(), 0
 
     def send(day, *requests):
-        nonlocal took
-        took += flood(s, [request("POST", path, token, {**body, "day": day}, f"h{next(count)}")
-                          for path, token, body in requests])
-    s.reset({"teams": [{"team_id": f"t{i}", "token": f"tok-{i}"} for i in range(20)],
+        nonlocal took, judged
+        plans = []
+        # the plan comes last, on its own, so that the model knows what it was made from
+        for some in (requests[:-1], requests[-1:]) if day else (requests,):
+            took += flood(s, [request("POST", path, token, {**body, "day": day},
+                                      f"h{next(count)}") for path, token, body in some],
+                          plans=plans)
+            for path, token, body in some:
+                if path != "/plans":
+                    got = model.answer("POST", path, token, {**body, "day": day},
+                                       f"m{next(count)}")
+                    assert got[0] in (200, 201), got
+        for plan in plans:
+            judged += judge(model, plan)
+    whole = {"teams": [{"team_id": f"t{i}", "token": f"tok-{i}"} for i in range(20)],
              "deployments": [{"deployment_id": f"d{i:03}", "team_id": f"t{i % 20}",
                               "criticality": 1 + i % 5, "windows": [i % 7, (i + 3) % 7]}
                              for i in range(DEPLOYMENTS)],
-             "feed_token": FEED, "scanner_token": SCANNER, "ops_token": OPS})
+             "feed_token": FEED, "scanner_token": SCANNER, "ops_token": OPS}
+    s.reset(whole)
+    model.reset(whole)
 
     def released(p, line):
         return "/releases", FEED, {**named(p), "version": version(p, line),
@@ -70,7 +119,8 @@ def fill(s, rng):
         now.append(("/plans", OPS, {"slots": 36}))
         send(day, *now)
     assert not late and not advisories
-    return took
+    print(f"{judged} of {DAYS} plans had slots left")
+    return took, model
 
 
 def past(i, rng):
@@ -87,13 +137,15 @@ def past(i, rng):
 def test_whole_history(connection):
     s, rng = connection, random.Random(5)
     began = time.perf_counter()
-    late = report("filling", fill(s, rng))
+    took, model = fill(s, rng)
+    late, plans = report("filling", took), []
     print(f"filled in {time.perf_counter() - began:.0f} s, "
           f"{s.summary()['open_exposures']} open exposures")
     late += report("alone", flood(s, [past(i, rng) for i in range(120)], 1))
     late += report("alone", flood(s, [
         request("POST", "/plans", OPS, {"day": DAYS + i, "slots": slots}, f"late{i}")
-        for i, slots in enumerate((36, 0, 1000, 5, 1000, 36, 1000))], 1))
+        for i, slots in enumerate((36, 0, 1000, 5, 1000, 36, 1000))], 1, plans))
+    assert sum([judge(model, plan) for plan in plans]) >= 1
     late += report("50 past", flood(s, [past(i, rng) for i in range(1200)]))
     late += report("50 sums", flood(s, [request("GET", "/summary", OPS, as_of=i % DAYS)
                                         for i in range(400)]))
@@ -132,10 +184,12 @@ def chains(s, window: int, pinned: bool):
     """300 deployments of two chains of 15 packages with 30 releases each. A package requires
     the one before it within `window` major versions; the advisories close from 20.0.0 on.
     `pinned`: the last package of a chain has one release, so the start cannot go far."""
-    s.reset({"teams": [{"team_id": "t1", "token": "tok-1"}],
+    model, whole = Model(), {"teams": [{"team_id": "t1", "token": "tok-1"}],
              "deployments": [{"deployment_id": f"d{i:03}", "team_id": "t1", "criticality": 3,
                               "windows": list(range(7))} for i in range(DEPLOYMENTS)],
-             "feed_token": FEED, "scanner_token": SCANNER, "ops_token": OPS})
+             "feed_token": FEED, "scanner_token": SCANNER, "ops_token": OPS}
+    s.reset(whole)
+    model.reset(whole)
     bodies = []
     for chain in "ab":
         for i in range(15):
@@ -149,12 +203,16 @@ def chains(s, window: int, pinned: bool):
             "advisory_id": f"A{chain}{n}", "ecosystem": "wren", "package": f"{chain}00",
             "ranges": [{"introduced": None, "fixed": f"{20 + n}.0.0"}], "severity": 60 + n,
             "likelihood": 500, "day": 0}) for n in range(5)]
-    flood(s, [request("POST", path, token, body, f"c{i}")
-              for i, (path, token, body) in enumerate(bodies)])
-    flood(s, [request("POST", f"/deployments/d{i:03}/scans", SCANNER, {"day": 0, "packages": [
+    scans = [(f"/deployments/d{i:03}/scans", SCANNER, {"day": 0, "packages": [
         {"ecosystem": "wren", "package": f"{chain}{n:02}", "version": f"{1 + i % window}.0.0"
-         if not pinned or n < 14 else "1.0.0"} for chain in "ab" for n in range(15)]}, f"s{i}")
-        for i in range(DEPLOYMENTS)])
+         if not pinned or n < 14 else "1.0.0"} for chain in "ab" for n in range(15)]})
+             for i in range(DEPLOYMENTS)]
+    for some in (bodies, scans):
+        flood(s, [request("POST", path, token, body, f"{path}{i}")
+                  for i, (path, token, body) in enumerate(some)])
+        for i, (path, token, body) in enumerate(some):
+            assert model.answer("POST", path, token, body, f"{path}{i}")[0] in (200, 201)
+    return model
 
 
 def planned(s, day, slots):
@@ -163,40 +221,25 @@ def planned(s, day, slots):
     took = time.perf_counter() - began
     assert status == 201, body
     print(f"  {slots} slots: {len(body['plan']['upgrades'])} upgrades, {took:.3f} s")
-    return took, body["plan"]["upgrades"]
+    return took, body["plan"]
 
 
-def test_chains_with_no_way_out(connection):                                    # items 70, 79
-    """No set exists: 20 is 19 steps of one from the pinned end, 14 packages away."""
-    chains(connection, 1, True)
+@pytest.mark.parametrize("shape", ["none", "long"])
+def test_chains(connection, shape):                                       # items 70, 79, ruling 6
+    """none: no set exists, 20 is 19 steps of one from the pinned end, 14 packages away.
+    long: the fleet runs 1 or 2, and a start at 20 needs the packages after it at 18, 16, ...:
+    nine or ten upgrades of the chain, so five slots close nothing."""
+    model = chains(connection, *((1, True) if shape == "none" else (2, False)))
     late = []
-    for day, slots in enumerate((36, 1000)):
-        took, ups = planned(connection, day, slots)
-        late += [took] if took >= 1 else []
-        assert ups == []
-    assert not late, late
-
-
-def test_chains_with_one_long_way(connection):                                  # items 70, 79
-    """Every deployment at 1 or 2: a start at 20 needs the packages after it at 18, 16, ...:
-    at least nine or ten upgrades of the chain, so never in five slots."""
-    chains(connection, 2, False)
-    late, closed = [], {}
     for day, slots in enumerate((5, 36, 1000)):
-        took, ups = planned(connection, day, slots)
-        late += [took] if took >= 1 else []
-        runs = {}
-        for up in ups:
-            runs.setdefault(up["deployment_id"], {})[up["package"]] = int(
-                up["version"].split(".")[0])
-        for i in range(DEPLOYMENTS):
-            moved = runs.get(f"d{i:03}", {})
-            for chain in "ab":
-                there = [moved.get(f"{chain}{n:02}", 1 + i % 2) for n in range(15)]
-                for n in range(1, 15):
-                    if {f"{chain}{n:02}", f"{chain}{n - 1:02}"} & set(moved):
-                        assert abs(there[n] - there[n - 1]) <= 2, (i, chain, there)
-                closed[slots] = closed.get(slots, 0) + (there[0] >= 20)
+        took, plan = planned(connection, day, slots)
+        late += [round(took, 3)] if took >= 1 else []
+        judge(model, plan)
+        closed = sum(up["package"] in ("a00", "b00") and int(up["version"].split(".")[0]) >= 20
+                     for up in plan["upgrades"])
+        print(f"  closes for {closed} packages")
+        if shape == "none" or slots == 5:
+            assert closed == 0
+        elif slots == 1000:
+            assert closed == 2 * DEPLOYMENTS
     assert not late, late
-    # five slots reach nothing, 36 at least one group, 1000 both chains of every deployment
-    assert closed[5] == 0 < closed[36] and closed[1000] == 2 * DEPLOYMENTS, closed

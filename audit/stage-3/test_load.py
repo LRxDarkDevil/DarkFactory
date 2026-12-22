@@ -30,9 +30,10 @@ def request(method, path, token, body=None, key=None, **params):
     return "\r\n".join(head).encode() + b"\r\n\r\n" + content, kind
 
 
-def flood(s, requests, width=50):
+def flood(s, requests, width=50, plans=None):
     """Send `requests` over `width` kept connections, one in flight on each, with raw sockets:
-    a client this light adds almost nothing to the times. Returns [(seconds, kind)]."""
+    a client this light adds almost nothing to the times. Returns [(seconds, kind)], and puts
+    the plans it is given into `plans`."""
     todo, took = iter(requests), []
     at = urlsplit(s.url)
 
@@ -47,6 +48,8 @@ def flood(s, requests, width=50):
             answer = await reader.readexactly(size)
             took.append((time.perf_counter() - began, kind))
             assert head[9:12] in (b"200", b"201"), (kind, head[:60], answer[:200])
+            if plans is not None and kind == "POST plans":
+                plans.append(json.loads(answer)["plan"])
         writer.close()
 
     async def all_lanes():

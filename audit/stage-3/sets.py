@@ -88,6 +88,78 @@ class Fit:
             self.hopeless.add(goal)
         return None
 
+    # ---- whether a set exists, at full size ------------------------------------------------
+
+    def agrees(self, holder, v, dep, w) -> bool:
+        """Whether `holder` at `v` and `dep` at `w` may stand together after the plan."""
+        still = all(at == self.running[p] and p not in self.moved
+                    for p, at in ((holder, v), (dep, w)))
+        return still or all(inside(w, (wanted,)) for d, wanted in self.needs(holder, v)
+                            if d == dep)
+
+    def narrowed(self, choices: dict, changed) -> dict | None:
+        """`choices` {package: versions} without those that no choice of a neighbour agrees
+        with, until nothing changes; None when a package has none left."""
+        choices, todo = dict(choices), set(changed)
+        while todo:
+            near = todo.pop()
+            for holder, dep in [(near, d) for d in self.links[near]] + \
+                    [(u, near) for u in self.users.get(near, ())]:
+                other = dep if holder == near else holder
+                if other == near or other not in choices:
+                    continue
+                left = [x for x in choices[other] if any(
+                    self.agrees(near, y, other, x) if holder == near else
+                    self.agrees(other, x, near, y) for y in choices[near])]
+                if not left:
+                    return None
+                if len(left) < len(choices[other]):
+                    choices[other] = left
+                    todo.add(other)
+        return choices
+
+    def exists(self, package, targets, taken: set, slot, room: int) -> bool:
+        """Whether some set that fits moves `package` to one of `targets` and takes at most
+        `room` slots beyond `taken`; `slot(package, at)` names an upgrade's slot. Exact, and
+        quick on long chains: choices are narrowed before and after every guess."""
+        if package in self.moved:
+            return False
+        if not hasattr(self, "links"):
+            self.links = {p: {d for at in (now, *self.newer(p)) for d, _ in self.needs(p, at)
+                              if d in self.running} for p, now in self.running.items()}
+        now, settled = {**self.running, **self.moved}, frozenset(self.moved.items())
+        if settled != getattr(self, "settled", None):
+            self.settled, self.base = settled, self.narrowed({
+                p: [at for at in ([now[p]] if p in self.moved else [now[p], *self.newer(p)])
+                    if at == self.running[p] or all(d in self.running
+                                                    for d, _ in self.needs(p, at))]
+                for p in self.running}, self.running)
+        assert self.base is not None, "the plan's own upgrades do not fit together"
+        choices = {**self.base, package: [at for at in targets if at in self.base[package]]}
+        if not choices[package]:
+            return False
+
+        def search(choices) -> bool:
+            if choices is None:
+                return False
+            forced = [p for p, left in choices.items() if now[p] not in left]
+            if sum(all(slot(p, at) not in taken for at in choices[p]) for p in forced) > room:
+                return False
+            open_ones = [p for p in forced if len(choices[p]) > 1]
+            if not open_ones:           # the rest may stay as it is: each has its present version
+                chosen = {p: choices[p][0] for p in forced}
+                problem = self.broken({**self.moved, **chosen})
+                if problem is None:
+                    return True
+                # a package that may stay does not agree with all of them at once: move it
+                p = next(p for p in problem[:2] if p not in chosen and p not in self.moved)
+                rest = [at for at in choices[p] if at != now[p]]
+                return bool(rest) and search(self.narrowed({**choices, p: rest}, (p,)))
+            p = min(open_ones, key=lambda p: len(choices[p]))
+            return any(search(self.narrowed({**choices, p: [at]}, (p,)))
+                       for at in sorted(choices[p], key=lambda at: slot(p, at) not in taken))
+        return search(self.narrowed(choices, (package,)))
+
     def every(self, limit: int = 200_000):
         """Every set of further upgrades that fits, by trying all of them: for small cases."""
         free = [p for p in self.running if p not in self.moved]

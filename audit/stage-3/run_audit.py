@@ -36,8 +36,8 @@ PARTS = {
     "load-spread": (["test_load.py", "-s", "-k", "spread"], 1),
     "load-dense": (["test_load.py", "-s", "-k", "dense"], 1),
     "load-history": (["test_history.py", "-s", "-k", "whole"], 1),
-    "chains-none": (["test_history.py", "-s", "-k", "no_way_out"], 1),
-    "chains-long": (["test_history.py", "-s", "-k", "one_long_way"], 1),
+    "chains-none": (["test_history.py", "-s", "-k", "chains and none"], 1),
+    "chains-long": (["test_history.py", "-s", "-k", "chains and long"], 1),
 }
 
 
