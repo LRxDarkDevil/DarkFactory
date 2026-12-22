@@ -1,7 +1,7 @@
-"""Strict JSON validation for the Stage 1 HTTP contract."""
+"""Strict JSON validation for the Stage 2 HTTP contract."""
 
 import re
-from functools import lru_cache
+from versions import ECOSYSTEMS, version_key
 
 
 class APIError(Exception):
@@ -46,7 +46,6 @@ def unique(values):
 
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-VERSION = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 
 
 def matching(value, pattern):
@@ -54,13 +53,21 @@ def matching(value, pattern):
     return value
 
 
-@lru_cache(maxsize=8192)
-def version_number(value):
-    return tuple(map(int, value.split(".")))
+def ecosystem(value):
+    require(type(value) is str and value in ECOSYSTEMS)
+    return value
 
 
-def version(value):
-    return version_number(matching(value, VERSION))
+def package(record):
+    return ecosystem(record.get("ecosystem", "plain")), matching(record["package"], PACKAGE)
+
+
+def version(kind, text):
+    require(type(text) is str)
+    try:
+        return version_key(kind, text)
+    except ValueError:
+        raise APIError(422, "validation_failed", "Invalid version for ecosystem") from None
 
 
 def windows(value):
@@ -92,19 +99,19 @@ def reset(body):
 
 
 def validate(operation, body):
-    if operation == "release":
-        fields(body, ("package", "version", "day"))
-        matching(body["package"], PACKAGE)
-        version(body["version"])
+    if operation in ("release", "yank"):
+        fields(body, ("package", "version", "day"), ("ecosystem",))
+        kind, _ = package(body)
+        version(kind, body["version"])
     elif operation == "advisory":
-        fields(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+        fields(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"), ("ecosystem",))
         matching(body["advisory_id"], ID)
-        matching(body["package"], PACKAGE)
+        kind, _ = package(body)
         integer(body["severity"], 0, 100)
         integer(body["likelihood"], 0, 1000)
         for interval in array(body["ranges"], 1, 10):
             fields(interval, ("introduced", "fixed"))
-            start, end = (None if interval[key] is None else version(interval[key])
+            start, end = (None if interval[key] is None else version(kind, interval[key])
                           for key in ("introduced", "fixed"))
             require(start is None or end is None or start < end)
     elif operation == "exploited":
@@ -113,9 +120,10 @@ def validate(operation, body):
         fields(body, ("day", "packages"))
         packages = []
         for item in array(body["packages"], maximum=30):
-            fields(item, ("package", "version"))
-            packages.append(matching(item["package"], PACKAGE))
-            version(item["version"])
+            fields(item, ("package", "version"), ("ecosystem",))
+            key = package(item)
+            packages.append(key)
+            version(key[0], item["version"])
         unique(packages)
     elif operation == "change":
         fields(body, ("day",), ("criticality", "windows"))
@@ -132,6 +140,12 @@ def validate(operation, body):
             matching(body["team_id"], ID)
         else:
             require(body["role"] in ("feed", "scanner"))
+    elif operation == "freeze":
+        fields(body, ("deployment_id", "from", "until", "day"))
+        matching(body["deployment_id"], ID)
+        day = integer(body["day"])
+        first = integer(body["from"], day)
+        integer(body["until"], first)
     elif operation == "plan":
         fields(body, ("day", "slots"))
         integer(body["slots"], 0, 1000)

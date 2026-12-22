@@ -144,7 +144,7 @@ class Service:
             return issue(409, "idempotency_key_reuse", "Key was used for a different request")
 
         try:
-            status, reply = state.prepare(name, target, body)
+            status, reply = state.prepare(name, target, body, caller)
         except APIError as error:
             status, reply = error.status, error.body
         self.store.record((caller, path, key, body, status, reply), encoded_body)

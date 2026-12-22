@@ -32,12 +32,12 @@ class TestPlanner(unittest.TestCase):
             })
 
         first, *rest = make_upgrades(state, 0, 1)
-        self.assertEqual(first, {"deployment_id": "b", "package": "lib", "version": "1.9.0"})
+        self.assertEqual(first, {"deployment_id": "b", "ecosystem": "plain", "package": "lib", "version": "1.9.0"})
         self.assertEqual(rest, [])
         self.assertEqual(make_upgrades(state, 0, 1000), [
-            first, {"deployment_id": "c", "package": "lib", "version": "1.9.0"},
+            first, {"deployment_id": "c", "ecosystem": "plain", "package": "lib", "version": "1.9.0"},
         ])
-        self.assertEqual(state.packages["b"]["lib"], "1.0.0")
+        self.assertEqual(state.packages["b"][("plain", "lib")], "1.0.0")
 
     @staticmethod
     def apply(state, operation, target, body):

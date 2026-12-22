@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from validation import APIError, ID, integer, matching, require
+from validation import APIError, ID, ecosystem, integer, matching, require
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +21,8 @@ ROUTES = {
     ("POST", "/_test/import"): Route("import"),
     ("POST", "/tokens"): Route("token", ("ops",)),
     ("POST", "/releases"): Route("release", ("feed",)),
+    ("POST", "/yanks"): Route("yank", ("feed",)),
+    ("POST", "/freezes"): Route("freeze", ("ops", "team")),
     ("POST", "/advisories"): Route("advisory", ("feed",)),
     ("GET", "/exposures"): Route("exposures", ("ops", "team")),
     ("GET", "/summary"): Route("summary", ("ops",)),
@@ -55,7 +57,7 @@ def exposure_args(state, caller, query):
     dep = values.get("deployment_id", [None])[0]
     if dep is not None:
         state.deployment(dep, caller)
-    require(values.keys() <= {"deployment_id", "limit", "after"})
+    require(values.keys() <= {"deployment_id", "limit", "after", "ecosystem"})
     require(all(len(group) == 1 for group in values.values()))
 
     limit_text = values.get("limit", ["100"])[0]
@@ -66,7 +68,8 @@ def exposure_args(state, caller, query):
         parts = values["after"][0].split("/")
         require(len(parts) == 2)
         after = tuple(matching(part, ID) for part in parts)
-    return dep, limit, after
+    kind = ecosystem(values["ecosystem"][0]) if "ecosystem" in values else None
+    return dep, limit, after, kind
 
 
 def issue(status, code, message):

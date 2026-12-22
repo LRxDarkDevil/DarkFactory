@@ -1,11 +1,12 @@
-"""Plan upgrades from the releases and risks visible on the requested day."""
+"""Score legal targets and allocate upgrade slots to deployments or groups."""
 
 from bisect import bisect_left
 from collections import defaultdict
 from dataclasses import dataclass
+from heapq import heapify, heappop, heappush
 from itertools import accumulate
 
-from validation import version_number
+from versions import package_key, version_key
 
 
 @dataclass(slots=True)
@@ -14,12 +15,13 @@ class Coverage:
     positions: dict
     spans: dict
     masks: list
-    suffix: list
+    targets: list
 
 
 def release_coverage(state, package):
-    versions = sorted(state.releases[package], key=version_number)
-    numbers = list(map(version_number, versions))
+    releases = state.releases[package]
+    numbers = sorted(releases)
+    versions = [releases[number] for number in numbers]
     starts = defaultdict(list)
     ends = defaultdict(list)
     spans = {}
@@ -43,16 +45,18 @@ def release_coverage(state, package):
             ends[right].append(1 << index)
 
     mask = 0
-    masks = []
-    for index in range(len(versions)):
+    masks, newest = [], {}
+    yanked = state.yanks.get(package, ())
+    for index, number in enumerate(numbers):
         for bit in ends[index]:
             mask &= ~bit
         for bit in starts[index]:
             mask |= bit
         masks.append(mask)
-    # An advisory in the suffix intersection affects every release in that suffix.
-    suffix = list(reversed(list(accumulate(reversed(masks), int.__and__))))
-    return Coverage(versions, {version: i for i, version in enumerate(versions)}, spans, masks, suffix)
+        if number not in yanked:
+            newest[mask] = index
+    return Coverage(versions, {number: i for i, number in enumerate(numbers)},
+                    spans, masks, sorted(newest.values()))
 
 
 def score_per_day(advisory):
@@ -78,13 +82,11 @@ class TargetCosts:
 
     def costs(self, current_exposures, day):
         last_day = day + self.horizon - 1
-        # A target may open a new exposure. Only exposures already open can be overdue.
         overdue = []
         for aid in self.coverage.spans:
             exposure = current_exposures.get(aid)
             if exposure is not None and exposure.fix_by < last_day:
-                late_days = min(self.horizon, last_day - exposure.fix_by)
-                overdue.append((aid, late_days))
+                overdue.append((aid, min(self.horizon, last_day - exposure.fix_by)))
         key = tuple(overdue)
         if key not in self.adjusted:
             extra = self.accumulate((aid, 4 * days * self.risk[aid]) for aid, days in key)
@@ -92,48 +94,81 @@ class TargetCosts:
         return self.adjusted[key]
 
 
-def best_target(coverage, current_index, costs):
-    current_mask = coverage.masks[current_index]
-    best_index = None
-    best_cost = None
-    for index in range(current_index + 1, len(coverage.versions)):
-        cost = costs[index]
-        if (best_cost is None or cost <= best_cost) and current_mask & ~coverage.masks[index]:
-            best_cost, best_index = cost, index
-    return costs[current_index] - best_cost, coverage.versions[best_index]
-
-
-def make_upgrades(state, day, slots):
-    if not slots:
-        return []
+def eligible_candidates(state, day):
     coverage_by_package = {}
     costs_by_package = {}
-    candidates = []
+    candidates = defaultdict(list)
     for dep, exposures in state.exposures.by_deployment.items():
-        if not exposures:
+        if not exposures or state.frozen(dep, day):
             continue
         deployment = state.deployments[dep]
         windows = deployment["windows"]
         if day % 7 not in windows:
             continue
-        # Budget for some candidates still waiting after their next maintenance window.
         horizon = min((window - day) % 7 or 7 for window in windows) + 8
-        packages = {state.advisories[aid]["package"] for aid in exposures}
+        packages = {package_key(state.advisories[aid]) for aid in exposures}
         for package in packages:
             if package not in coverage_by_package:
                 coverage_by_package[package] = release_coverage(state, package)
             coverage = coverage_by_package[package]
-            index = coverage.positions[state.packages[dep][package]]
-            if index == len(coverage.versions) - 1:
-                continue
-            if not coverage.masks[index] & ~coverage.suffix[index + 1]:
+            current = version_key(package[0], state.packages[dep][package])
+            index = coverage.positions[current]
+            mask = coverage.masks[index]
+            targets = [i for i in coverage.targets if i > index and mask & ~coverage.masks[i]]
+            if not targets:
                 continue
             cost_key = (package, horizon)
             if cost_key not in costs_by_package:
                 costs_by_package[cost_key] = TargetCosts(state, coverage, horizon)
             costs = costs_by_package[cost_key].costs(exposures, day)
-            benefit, version = best_target(coverage, index, costs)
-            candidates.append((-benefit * deployment["criticality"], dep, package, version))
+            criticality = deployment["criticality"]
+            if package[0] == "plain":
+                targets = [min(targets, key=lambda i: (costs[i], -i))]
+            for i in targets:
+                slot = (*package, i, dep if package[0] == "plain" else "")
+                benefit = (costs[index] - costs[i]) * criticality
+                candidates[slot].append((benefit, dep))
+    return coverage_by_package, candidates
 
-    return [{"deployment_id": dep, "package": package, "version": version}
-            for _, dep, package, version in sorted(candidates)[:slots]]
+
+def slot_score(members):
+    return sum(score for score, _ in members if score > 0) or max(score for score, _ in members)
+
+
+def make_upgrades(state, day, slots):
+    if not slots:
+        return []
+    coverage, candidates = eligible_candidates(state, day)
+    heap = [(-slot_score(members), slot) for slot, members in candidates.items()]
+    heapify(heap)
+    assigned, chosen = set(), []
+    while heap and len(chosen) < slots:
+        previous, slot = heappop(heap)
+        package = slot[:2]
+        members = [(score, dep) for score, dep in candidates[slot] if (dep, package) not in assigned]
+        if not members:
+            continue
+        priority = -slot_score(members)
+        if priority != previous:
+            heappush(heap, (priority, slot))
+            continue
+        selected = [dep for score, dep in members if score > 0]
+        if not selected:
+            selected = [min(members, key=lambda item: (-item[0], item[1]))[1]]
+        assigned.update((dep, package) for dep in selected)
+        chosen.append((slot, selected))
+
+    # With budget left, every closing upgrade that can still be added is required.
+    if len(chosen) < slots:
+        for slot, selected in chosen:
+            package = slot[:2]
+            for _, dep in candidates[slot]:
+                if (dep, package) not in assigned:
+                    selected.append(dep)
+                    assigned.add((dep, package))
+    upgrades = []
+    for (ecosystem, package, index, _), selected in chosen:
+        version = coverage[(ecosystem, package)].versions[index]
+        upgrades.extend({"deployment_id": dep, "ecosystem": ecosystem,
+                         "package": package, "version": version} for dep in sorted(selected))
+    return upgrades
