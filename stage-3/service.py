@@ -5,7 +5,7 @@ from concurrent.futures import Future
 from queue import Empty, SimpleQueue
 from threading import Lock, Thread
 
-from routes import exposure_args, issue, resolve, split
+from routes import exposure_args, historical_day, issue, resolve, split
 from state import State
 from storage import Store, decode, encode, export_document, read_document
 from validation import APIError, require, reset, validate
@@ -72,8 +72,10 @@ class Service:
                 return 200, {"status": "ok"}
             if route and route.name == "export":
                 with self.lock:
-                    initial, events = self.store.state.initial, self.store.events.copy()
-                return 200, export_document(initial, events)
+                    initial = self.store.state.initial
+                    history_floor = self.store.state.history_floor
+                    events = self.store.events.copy()
+                return 200, export_document(initial, events, history_floor=history_floor)
             if route and route.name in ("reset", "import"):
                 return self.replace(route.name, self.parse(raw_body))
             future = Future()
@@ -119,12 +121,12 @@ class Service:
         name = route.name
         if method == "GET":
             if name == "deployment":
-                return 200, {"deployment": record}
+                return 200, {"deployment": state.deployment_at(target, historical_day(state, query))}
             if name == "read_advisory":
                 return 200, {"advisory": record}
             if name == "exposures":
                 return 200, state.exposure_page(caller, *exposure_args(state, caller, query))
-            return 200, state.summary
+            return 200, state.risk.at(historical_day(state, query))
 
         body = self.parse(raw_body)
         validate(name, body)

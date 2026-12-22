@@ -1,0 +1,130 @@
+"""Exact search for a dependency-compatible upgrade set on one deployment."""
+
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+
+from package_versions import version_key
+
+
+def slot_key(deployment, package, version):
+    return package, version, deployment if package[0] == "plain" else ""
+
+
+class UpgradeSearch:
+    def __init__(self, state, deployment, released):
+        self.deployment = deployment
+        self.catalog = state.dependencies
+        self.current = {package: version_key(package[0], version)
+                        for package, version in state.packages[deployment].items()}
+        self.options = {}
+        self.incoming = defaultdict(list)
+        for package, version in self.current.items():
+            versions = released[package]
+            self.options[package] = versions[bisect_right(versions, version):]
+            for requirement in self.catalog.for_version(package, version):
+                self.incoming[requirement.package].append((package, requirement))
+
+    def inspect(self, moved):
+        """Identify unchanged packages that a partial assignment forces to move."""
+        forced = set()
+        constraints = defaultdict(list)
+        for package, version in moved.items():
+            for requirement in self.catalog.for_version(package, version):
+                target = requirement.package
+                if target in moved:
+                    if not requirement.holds(moved[target]):
+                        return None
+                else:
+                    current = self.current.get(target)
+                    if current is None:
+                        return None
+                    constraints[target].append(requirement)
+                    if not requirement.holds(current):
+                        forced.add(target)
+            for source, requirement in self.incoming.get(package, ()):
+                if source not in moved and not requirement.holds(version):
+                    forced.add(source)
+        return forced, constraints
+
+    def allows(self, moved):
+        result = self.inspect(moved)
+        return result is not None and not result[0]
+
+    @staticmethod
+    def bounds(versions, requirements):
+        first, end = 0, len(versions)
+        for requirement in requirements:
+            if requirement.introduced is not None:
+                first = max(first, bisect_left(versions, requirement.introduced))
+            if requirement.fixed is not None:
+                end = min(end, bisect_left(versions, requirement.fixed))
+        return first, end
+
+    def viable(self, package, version, moved):
+        """Reject ranges whose target cannot hold even after another upgrade."""
+        for requirement in self.catalog.for_version(package, version):
+            target = requirement.package
+            if target in moved:
+                if not requirement.holds(moved[target]):
+                    return False
+            elif not requirement.holds(self.current.get(target)):
+                options = self.options.get(target, ())
+                first, end = self.bounds(options, (requirement,))
+                if first >= end:
+                    return False
+        return True
+
+    def find(self, package, targets, fixed, paid, budget):
+        """Find a completion without changing any version already chosen in the plan."""
+        if package in fixed:
+            return None
+        dead = set()
+        moved = dict(fixed)
+        for target in targets:
+            extra = int(slot_key(self.deployment, package, target) not in paid)
+            if extra > budget or not self.viable(package, target, moved):
+                continue
+            moved[package] = target
+            solution = self._complete(moved, paid, budget - extra, dead)
+            del moved[package]
+            if solution is not None:
+                return {key: version for key, version in solution.items() if key not in fixed}
+        return None
+
+    def _complete(self, moved, paid, budget, dead):
+        outcome = self.inspect(moved)
+        if outcome is None:
+            return None
+        forced, constraints = outcome
+        if not forced:
+            return moved.copy()
+
+        fingerprint = tuple(sorted(moved.items()))
+        if fingerprint in dead:
+            return None
+        choices = None
+        minimum = 0
+        for package in sorted(forced):
+            versions = self.options[package]
+            first, end = self.bounds(versions, constraints[package])
+            available = []
+            for version in reversed(versions[first:end]):
+                cost = int(slot_key(self.deployment, package, version) not in paid)
+                if cost <= budget and self.viable(package, version, moved):
+                    available.append((cost, version))
+            if not available:
+                dead.add(fingerprint)
+                return None
+            minimum += min(cost for cost, _ in available)
+            if choices is None or len(available) < len(choices[1]):
+                choices = (package, available)
+        if minimum <= budget:
+            package, available = choices
+            for cost, version in sorted(available, key=lambda option: option[0]):
+                moved[package] = version
+                solution = self._complete(moved, paid, budget - cost, dead)
+                del moved[package]
+                if solution is not None:
+                    return solution
+        dead.add(fingerprint)
+        return None

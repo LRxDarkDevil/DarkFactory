@@ -1,4 +1,4 @@
-"""ASGI entry point for the Stage 2 service."""
+"""ASGI entry point for the Stage 3 service."""
 
 import asyncio
 import os

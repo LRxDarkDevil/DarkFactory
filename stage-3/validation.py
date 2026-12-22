@@ -1,4 +1,4 @@
-"""Strict JSON validation for the Stage 2 HTTP contract."""
+"""Strict JSON validation for the Stage 3 HTTP contract."""
 
 import re
 from package_versions import ECOSYSTEMS, version_key
@@ -98,11 +98,28 @@ def reset(body):
     unique(deployment_ids)
 
 
+def validate_range(kind, interval):
+    fields(interval, ("introduced", "fixed"))
+    start, end = (None if interval[key] is None else version(kind, interval[key])
+                  for key in ("introduced", "fixed"))
+    require(start is None or end is None or start < end)
+
+
 def validate(operation, body):
     if operation in ("release", "yank"):
-        fields(body, ("package", "version", "day"), ("ecosystem",))
-        kind, _ = package(body)
+        optional = ("ecosystem", "requires") if operation == "release" else ("ecosystem",)
+        fields(body, ("package", "version", "day"), optional)
+        kind, name = package(body)
         version(kind, body["version"])
+        if "requires" in body:
+            names = []
+            for requirement in array(body["requires"], maximum=10):
+                fields(requirement, ("package", "range"))
+                other = matching(requirement["package"], PACKAGE)
+                require(other != name)
+                names.append(other)
+                validate_range(kind, requirement["range"])
+            unique(names)
     elif operation == "advisory":
         fields(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"), ("ecosystem",))
         matching(body["advisory_id"], ID)
@@ -110,10 +127,7 @@ def validate(operation, body):
         integer(body["severity"], 0, 100)
         integer(body["likelihood"], 0, 1000)
         for interval in array(body["ranges"], 1, 10):
-            fields(interval, ("introduced", "fixed"))
-            start, end = (None if interval[key] is None else version(kind, interval[key])
-                          for key in ("introduced", "fixed"))
-            require(start is None or end is None or start < end)
+            validate_range(kind, interval)
     elif operation == "exploited":
         fields(body, ("day",))
     elif operation == "scan":

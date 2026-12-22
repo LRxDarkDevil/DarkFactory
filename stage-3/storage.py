@@ -7,11 +7,12 @@ import sqlite3
 
 from routes import resolve
 from state import EMPTY_RESET, State
-from validation import APIError, require, reset
+from validation import APIError, integer, require, reset
 
 
 STAGE_1_FORMAT = "exposure-stage-1/journal/1"
-FORMAT = "exposure-stage-2/journal/1"
+STAGE_2_FORMAT = "exposure-stage-2/journal/1"
+FORMAT = "exposure-stage-3/journal/1"
 
 
 def encode(value):
@@ -43,31 +44,43 @@ def replay(state, event, encoded_body=None):
     )
 
 
-def restore(initial, events):
-    state = State(initial)
+def restore(initial, events, history_floor=0):
+    state = State(initial, history_floor)
     for event in events:
         replay(state, event)
     return state
 
 
-def export_document(initial, events, format_name=FORMAT):
+def export_document(initial, events, format_name=FORMAT, history_floor=0):
     contents = {"format": format_name, "reset": initial, "journal": events}
+    if format_name == FORMAT:
+        contents["history_floor"] = history_floor
     checksum = hashlib.sha256(encode(contents).encode()).hexdigest()
     return dict(contents, checksum=checksum)
 
 
 def read_document(document):
     try:
-        require(type(document) is dict and document.keys() == {"format", "reset", "journal", "checksum"})
-        initial, events = document["reset"], document["journal"]
+        require(type(document) is dict)
         format_name = document["format"]
-        require(format_name in (FORMAT, STAGE_1_FORMAT) and type(events) is list)
+        require(format_name in (FORMAT, STAGE_2_FORMAT, STAGE_1_FORMAT))
+        expected = {"format", "reset", "journal", "checksum"}
+        if format_name == FORMAT:
+            expected.add("history_floor")
+        require(document.keys() == expected)
+        initial, events = document["reset"], document["journal"]
+        require(type(events) is list)
+        floor = integer(document.get("history_floor", 0))
         checksum = document["checksum"]
         require(type(checksum) is str and checksum.isascii())
-        require(hmac.compare_digest(checksum, export_document(initial, events, format_name)["checksum"]))
+        canonical = export_document(initial, events, format_name, floor)
+        require(hmac.compare_digest(checksum, canonical["checksum"]))
         if initial != EMPTY_RESET:
             reset(initial)
-        candidate = restore(initial, events)
+        candidate = restore(initial, events, floor)
+        if format_name != FORMAT:
+            candidate.history_floor = candidate.day
+        require(candidate.history_floor <= candidate.day)
         return candidate, events
     except (AttributeError, KeyError, IndexError, ValueError, TypeError, RecursionError):
         raise APIError(422, "validation_failed", "Invalid state transfer document") from None
@@ -85,9 +98,9 @@ class Store:
 
     def reload(self):
         row = self.db.execute("SELECT body FROM configuration WHERE id=1").fetchone()
-        initial = decode(row[0]) if row else EMPTY_RESET
+        config = decode(row[0]) if row else {"reset": EMPTY_RESET, "history_floor": 0}
         self.events = [decode(event) for event, in self.db.execute("SELECT event FROM journal ORDER BY id")]
-        self.state = restore(initial, self.events)
+        self.state = restore(config["reset"], self.events, config["history_floor"])
 
     def record(self, event, encoded_body):
         self.db.execute("INSERT INTO journal (event) VALUES (?)", (encode(event),))
@@ -97,7 +110,7 @@ class Store:
     def replace(self, state, events):
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO configuration (id, body) VALUES (1, ?)",
-                            (encode(state.initial),))
+                            (encode({"reset": state.initial, "history_floor": state.history_floor}),))
             self.db.execute("DELETE FROM journal")
             self.db.executemany("INSERT INTO journal (event) VALUES (?)",
                                 ((encode(event),) for event in events))

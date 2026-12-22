@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
 from itertools import accumulate
 
-from package_versions import package_key, version_key
+from package_versions import package_key
+from upgrade_search import UpgradeSearch, slot_key
 
 
 SHARED_TARGET_LIMIT = 64
@@ -20,6 +21,8 @@ class Coverage:
     masks: list
     targets: list
     preferred: set
+    numbers: list
+    legal: list
 
 
 def release_coverage(state, package):
@@ -49,7 +52,7 @@ def release_coverage(state, package):
             ends[right].append(1 << index)
 
     mask = 0
-    masks, newest = [], {}
+    masks, newest, legal = [], {}, []
     yanked = state.yanks.get(package, ())
     for index, number in enumerate(numbers):
         for bit in ends[index]:
@@ -59,6 +62,7 @@ def release_coverage(state, package):
         masks.append(mask)
         if number not in yanked:
             newest[mask] = index
+            legal.append(index)
     # A newer target with fewer affected advisories dominates the older target.
     # Stop testing dominance when the frontier is large and let the shortlist bound it.
     frontier = []
@@ -76,7 +80,7 @@ def release_coverage(state, package):
     # Keep broadly safe targets and retain every deployment's own best target.
     preferred = set(sorted(frontier, key=lambda i: (masks[i].bit_count(), -i))[:SHARED_TARGET_LIMIT])
     return Coverage(versions, {number: i for i, number in enumerate(numbers)},
-                    spans, masks, sorted(frontier), preferred)
+                    spans, masks, sorted(frontier), preferred, numbers, legal)
 
 
 def score_per_day(advisory):
@@ -132,108 +136,228 @@ class TargetCosts:
         self.options[key] = eligible
         return eligible
 
-def eligible_candidates(state, day):
-    coverage_by_package = {}
-    costs_by_package = {}
-    candidates = defaultdict(list)
-    remaining = set()
-    for dep, exposures in state.exposures.by_deployment.items():
-        if not exposures or state.frozen(dep, day):
-            continue
-        deployment = state.deployments[dep]
-        windows = deployment["windows"]
-        if day % 7 not in windows:
-            continue
-        horizon = min((window - day) % 7 or 7 for window in windows) + 8
-        packages = {package_key(state.advisories[aid]) for aid in exposures}
-        for package in packages:
-            if package not in coverage_by_package:
-                coverage_by_package[package] = release_coverage(state, package)
-            coverage = coverage_by_package[package]
-            current = version_key(package[0], state.packages[dep][package])
-            index = coverage.positions[current]
-            if not coverage.targets or index >= coverage.targets[-1]:
-                continue
-            cost_key = (package, horizon)
-            if cost_key not in costs_by_package:
-                costs_by_package[cost_key] = TargetCosts(state, coverage, horizon)
-            target_costs = costs_by_package[cost_key]
-            costs = target_costs.costs(exposures, day)
-            targets = target_costs.choices(index, costs, package[0] == "plain")
-            if not targets:
-                continue
-            criticality = deployment["criticality"]
-            remaining.add((dep, package))
-            for i in targets:
-                slot = (*package, i, dep if package[0] == "plain" else "")
-                benefit = (costs[index] - costs[i]) * criticality
-                candidates[slot].append((benefit, dep))
-    return coverage_by_package, candidates, remaining
+
+class Planning:
+    def __init__(self, state, day, slots):
+        self.state = state
+        self.day = day
+        self.slots = slots
+        self.paid = set()
+        self.coverage = {}
+        self.cost_models = {}
+        self.fleet_costs = {}
+        self.groups = defaultdict(dict)
+        self.chosen = defaultdict(dict)
+        self.contexts = {}
+        self.available = {
+            dep: record for dep, record in state.deployments.items()
+            if day % 7 in record["windows"] and not state.frozen(dep, day)
+        }
+        self.horizons = {
+            dep: min((window - day) % 7 or 7 for window in record["windows"]) + 8
+            for dep, record in self.available.items()
+        }
+        self.released = {package: sorted(releases.keys() - state.yanks.get(package, set()))
+                         for package, releases in state.releases.items()}
+        self.related = {package for package, _ in state.dependencies.by_release}
+        self.related.update(req.package for requirements in state.dependencies.by_release.values()
+                            for req in requirements)
+        self.open_packages = {
+            dep: sorted({package_key(state.advisories[aid]) for aid in state.exposures.by_deployment[dep]})
+            for dep in self.available
+        }
+
+    def context(self, dep):
+        if dep not in self.contexts:
+            self.contexts[dep] = UpgradeSearch(self.state, dep, self.released)
+        return self.contexts[dep]
+
+    def releases(self, package):
+        if package not in self.coverage:
+            self.coverage[package] = release_coverage(self.state, package)
+        return self.coverage[package]
+
+    def costs(self, dep, package):
+        key = (dep, package)
+        if key not in self.fleet_costs:
+            horizon = self.horizons[dep]
+            group = (package, horizon)
+            if group not in self.cost_models:
+                self.cost_models[group] = TargetCosts(self.state, self.releases(package), horizon)
+            exposures = self.state.exposures.by_deployment[dep]
+            self.fleet_costs[key] = self.cost_models[group].costs(exposures, self.day)
+        return self.fleet_costs[key]
+
+    def targets(self, dep, package, exact=False):
+        coverage = self.releases(package)
+        index = coverage.positions[self.context(dep).current[package]]
+        if not coverage.legal or index >= coverage.legal[-1]:
+            return []
+        costs = self.costs(dep, package)
+        if package not in self.related:
+            model = self.cost_models[package, self.horizons[dep]]
+            indices = model.choices(index, costs, package[0] == "plain")
+        else:
+            mask = coverage.masks[index]
+            indices = [target for target in coverage.legal
+                       if target > index and mask & ~coverage.masks[target]]
+            indices.sort(key=lambda target: (costs[target], -target))
+            if not exact:
+                indices = indices[:5]
+        return [coverage.numbers[i] for i in indices]
+
+    def gain(self, dep, moves):
+        total = 0
+        for package, target in moves.items():
+            initial = self.context(dep).current[package]
+            coverage = self.releases(package)
+            costs = self.costs(dep, package)
+            total += costs[coverage.positions[initial]] - costs[coverage.positions[target]]
+        return total * self.available[dep]["criticality"]
+
+    def generate(self):
+        for dep, packages in self.open_packages.items():
+            for package in packages:
+                targets = self.targets(dep, package)
+                if not targets:
+                    continue
+                if package not in self.related:
+                    for target in targets:
+                        self.offer(dep, {package: target})
+                    continue
+                search = self.context(dep)
+                for target in targets:
+                    bundle = search.find(package, (target,), {}, set(), self.slots)
+                    if bundle:
+                        self.offer(dep, bundle)
+
+    def offer(self, dep, moves):
+        group = tuple(sorted(slot_key(dep, package, version) for package, version in moves.items()))
+        self.groups[group][dep] = (self.gain(dep, moves), moves)
+
+    def fits(self, dep, additions):
+        chosen = self.chosen[dep]
+        for package, version in additions.items():
+            if package in chosen and version != chosen[package]:
+                return False
+        return (not any(package in self.related for package in additions)
+                or self.context(dep).allows(chosen | additions))
+
+    def add(self, dep, moves):
+        self.chosen[dep].update(moves)
+        self.paid.update(slot_key(dep, package, version) for package, version in moves.items())
 
 
-def slot_score(members):
-    return sum(score for score, _ in members if score > 0) or max(score for score, _ in members)
+    def members(self, group):
+        members = []
+        for dep, (score, moves) in self.groups[group].items():
+            chosen = self.chosen[dep]
+            additions = {package: version for package, version in moves.items() if package not in chosen}
+            if not additions or not self.fits(dep, moves):
+                continue
+            if len(additions) != len(moves):
+                score = self.gain(dep, additions)
+            members.append((score, dep, additions))
+        return members
+
+    @staticmethod
+    def priority(members, cost):
+        positive = sum(score for score, *_ in members if score > 0)
+        best = positive or max(score for score, *_ in members)
+        return -best // max(1, 2 * cost) if best >= 0 else -best
+
+    def allocate(self):
+        queue = []
+        versions = defaultdict(int)
+        sharing = defaultdict(list)
+        for group, offered in self.groups.items():
+            initial = [(score, dep) for dep, (score, _) in offered.items()]
+            queue.append((self.priority(initial, len(group)), group, 0))
+            for slot in group:
+                if not slot[2]:
+                    sharing[slot].append(group)
+        heapify(queue)
+        while queue:
+            rank, group, revision = heappop(queue)
+            if revision != versions[group]:
+                continue
+            cost = sum(slot not in self.paid for slot in group)
+            if cost > self.slots - len(self.paid):
+                continue
+            members = self.members(group)
+            if not members:
+                continue
+            updated = self.priority(members, cost)
+            if rank != updated:
+                heappush(queue, (updated, group, revision))
+                continue
+            selected = [member for member in members if member[0] > 0]
+            if not selected:
+                if not cost:
+                    continue
+                selected = [min(members, key=lambda member: (-member[0], member[1]))]
+            newly_paid = {slot for slot in group if slot not in self.paid}
+            for _, dep, moves in selected:
+                self.add(dep, moves)
+            affected = {related for slot in newly_paid for related in sharing[slot]}
+            for related in sorted(affected - {group}):
+                versions[related] += 1
+                heappush(queue, (float("-inf"), related, versions[related]))
+
+    def complete(self):
+        """Prove no more closing set fits whenever any slots remain."""
+        while len(self.paid) < self.slots:
+            prior = len(self.paid)
+            for dep, packages in self.open_packages.items():
+                for package in packages:
+                    room = self.slots - len(self.paid)
+                    if not room:
+                        return
+                    fixed = self.chosen[dep]
+                    if package in fixed:
+                        continue
+                    targets = self.targets(dep, package, exact=True)
+                    if not targets:
+                        continue
+                    if package not in self.related:
+                        self.add(dep, {package: targets[0]})
+                        continue
+                    moves = self.context(dep).find(package, targets, fixed, self.paid, room)
+                    if moves:
+                        self.add(dep, moves)
+            if len(self.paid) == prior:
+                return
+
+    def add_safe_upgrades(self):
+        """Use paid shared slots to move compatible installations without opening exposures."""
+        shared = sorted((slot for slot in self.paid if not slot[2]), reverse=True)
+        for package, target, _ in shared:
+            coverage = self.releases(package)
+            mask = coverage.masks[coverage.positions[target]]
+            for dep in self.available:
+                if package in self.chosen[dep] or package not in self.state.packages[dep]:
+                    continue
+                current = self.context(dep).current[package]
+                if current < target and not (mask & ~coverage.masks[coverage.positions[current]]):
+                    upgrade = {package: target}
+                    if self.fits(dep, upgrade):
+                        self.add(dep, upgrade)
+
+    def upgrades(self):
+        result = []
+        for dep, moves in sorted(self.chosen.items()):
+            for (ecosystem, package), version in sorted(moves.items()):
+                result.append({"deployment_id": dep, "ecosystem": ecosystem, "package": package,
+                               "version": self.state.releases[(ecosystem, package)][version]})
+        return result
 
 
 def make_upgrades(state, day, slots):
     if not slots:
         return []
-    coverage, candidates, remaining = eligible_candidates(state, day)
-    heap = [(-slot_score(members), slot) for slot, members in candidates.items()]
-    heapify(heap)
-    assigned, chosen = set(), []
-    while remaining and heap and len(chosen) < slots:
-        previous, slot = heappop(heap)
-        package = slot[:2]
-        members = [(score, dep) for score, dep in candidates[slot] if (dep, package) not in assigned]
-        if not members:
-            continue
-        priority = -slot_score(members)
-        if priority != previous:
-            heappush(heap, (priority, slot))
-            continue
-        selected = [dep for score, dep in members if score > 0]
-        if not selected:
-            selected = [min(members, key=lambda item: (-item[0], item[1]))[1]]
-        assigned.update((dep, package) for dep in selected)
-        remaining.difference_update((dep, package) for dep in selected)
-        chosen.append((slot, selected))
-
-    # With budget left, every closing upgrade that can still be added is required.
-    if len(chosen) < slots:
-        for slot, selected in chosen:
-            package = slot[:2]
-            for _, dep in candidates[slot]:
-                if (dep, package) not in assigned:
-                    selected.append(dep)
-                    assigned.add((dep, package))
-    add_safe_upgrades(state, day, coverage, chosen, assigned)
-    upgrades = []
-    for (ecosystem, package, index, _), selected in chosen:
-        version = coverage[(ecosystem, package)].versions[index]
-        upgrades.extend({"deployment_id": dep, "ecosystem": ecosystem,
-                         "package": package, "version": version} for dep in sorted(selected))
-    return upgrades
-
-def add_safe_upgrades(state, day, coverage, chosen, assigned):
-    """Use paid non-plain slots for additional upgrades that open no exposure."""
-    shared = sorted((entry for entry in chosen if entry[0][0] != "plain"),
-                    key=lambda entry: (entry[0][:2], -entry[0][2]))
-    if not shared:
-        return
-    eligible = [dep for dep, deployment in state.deployments.items()
-                if day % 7 in deployment["windows"] and not state.frozen(dep, day)]
-    for slot, selected in shared:
-        package, target = slot[:2], slot[2]
-        release = coverage[package]
-        target_mask = release.masks[target]
-        for dep in eligible:
-            if (dep, package) in assigned:
-                continue
-            installed = state.packages[dep].get(package)
-            if installed is None:
-                continue
-            current = release.positions[version_key(package[0], installed)]
-            if current < target and not (target_mask & ~release.masks[current]):
-                selected.append(dep)
-                assigned.add((dep, package))
+    plan = Planning(state, day, slots)
+    plan.generate()
+    plan.allocate()
+    plan.complete()
+    plan.add_safe_upgrades()
+    return plan.upgrades()
