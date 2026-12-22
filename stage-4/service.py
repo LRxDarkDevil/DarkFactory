@@ -64,7 +64,13 @@ class Service:
             if route and route.name == "plan" and ready:
                 self.sync(ready)
                 ready = []
-            ready.append((future, self.answer(*args)))
+            result = self.answer(*args)
+            if args[2] == "GET" and not self.store.db.in_transaction:
+                # A read of committed state need not wait behind the rest of
+                # the batch, including unrelated historical queries.
+                future.set_result(result)
+            else:
+                ready.append((future, result))
         self.sync(ready)
 
     def sync(self, ready):
@@ -167,11 +173,10 @@ class Service:
             parts = path.split("/")
             parts[2] = target
             path = "/".join(parts)
-        encoded_body = encode(body)
         previous = state.replies.get((caller, key))
         if previous is not None:
             original_path, original_body, status, reply = previous
-            if path == original_path and encoded_body == original_body:
+            if path == original_path and encode(body) == encode(original_body):
                 return status, reply
             return issue(409, "idempotency_key_reuse", "Key was used for a different request")
 
@@ -188,5 +193,5 @@ class Service:
                 status, reply = state.prepare(name, target, body, caller)
         except APIError as error:
             status, reply = error.status, error.body
-        self.store.record((caller, path, key, body, status, reply), encoded_body)
+        self.store.record((caller, path, key, body, status, reply))
         return status, reply

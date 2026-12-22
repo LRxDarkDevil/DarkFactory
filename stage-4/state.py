@@ -24,8 +24,9 @@ def conflict(code, message):
 
 
 class State:
-    def __init__(self, initial, history_floor=0):
+    def __init__(self, initial, history_floor=0, follow_since=0):
         self.initial = initial
+        self.follow_since = follow_since
         self.history_floor = history_floor
         self.import_floor = 0
         self.sequence = 0
@@ -178,63 +179,85 @@ class State:
         old = self.advisories.get(aid, record)
         self.advisories[aid] = record
         package = package_key(record)
-        if geometry:
-            self.advisories_by_ecosystem[package[0]].add(aid)
-            self.exposures.revise(record, moment)
-            ranges = self.exposures.ranges[aid]
-        else:
+        opened = self.exposures.by_advisory[aid]
+        if not geometry:
             since = record["exploited_day"]
             self.exposures.flags[aid] = (self.sequence, since)
             self.timeline.retro(since, self.day, self.sequence, advisory=aid)
-            ranges = self.exposures.ranges[aid]
-        for dep, scans in self.timeline.scans.items():
-            if not contains(ranges, scans[-1].versions.get(package)):
-                exposure = None
-            else:
-                existing = self.exposures.by_deployment[dep].get(aid)
-                opening = existing.opened_day if existing is not None else moment[0]
-                exposure = open_exposure(opening, record["severity"])
-            self.set_exposure(dep, aid, old, record, exposure)
+            for dep, exposure in opened.items():
+                self.set_exposure(dep, aid, old, record, exposure)
+            return
+
+        self.advisories_by_ecosystem[package[0]].add(aid)
+        previous = self.exposures.ranges.get(aid)
+        self.exposures.revise(record, moment)
+        ranges = self.exposures.ranges[aid]
+        severity = record["severity"]
+        if not ranges:
+            for dep in tuple(opened):
+                self.set_exposure(dep, aid, old, record, None)
+        elif previous == ranges:
+            for dep, exposure in opened.items():
+                updated = open_exposure(exposure.opened_day, severity)
+                self.set_exposure(dep, aid, old, record, updated)
+        else:
+            created = open_exposure(moment[0], severity)
+            matching = {}
+            for dep, scans in self.timeline.scans.items():
+                version = scans[-1].versions.get(package)
+                if version not in matching:
+                    matching[version] = contains(ranges, version)
+                existing = opened.get(dep)
+                if matching[version]:
+                    exposure = created if existing is None else open_exposure(existing.opened_day, severity)
+                    self.set_exposure(dep, aid, old, record, exposure)
+                elif existing is not None:
+                    self.set_exposure(dep, aid, old, record, None)
 
     def apply_scan(self, target, body, moment):
         timeline = self.timeline
-        point = timeline.scan(target, moment, sorted(map(describe_package, body["packages"]), key=package_key))
-        self.follow_through.observed(target, moment[0], point.versions, self.day)
+        point, index = timeline.scan(target, moment, body["packages"])
+        if self.day >= self.follow_since:
+            self.follow_through.observed(target, moment[0], point.versions, self.day)
         scans = timeline.scans[target]
-        index = timeline.scan_index(target, moment[0], self.sequence)
         previous = scans[index - 1]
         latest = scans[-1]
-        changed = {package for package in previous.versions.keys() | point.versions.keys()
-                   if previous.versions.get(package) != point.versions.get(package)}
         late = moment[0] < self.day
-        if late and changed:
-            timeline.retro(moment[0], self.day, self.sequence, deployment=target, packages=changed)
+        affected = set()
+        changed = (() if previous.versions is point.versions
+                   else previous.versions.keys() | point.versions.keys())
         for package in changed:
-            before = self.exposures.matching(package, previous.versions.get(package))
-            after = self.exposures.matching(package, point.versions.get(package))
+            old_version, new_version = previous.versions.get(package), point.versions.get(package)
+            if old_version == new_version:
+                continue
             if late:
-                # An intervening scan can restore the version without restoring its old opening.
-                for aid in self.exposures.matching(package, latest.versions.get(package)):
+                candidates = self.exposures.affected_by_late_scan(package, old_version, new_version, moment)
+                affected.update(candidates)
+                current = self.exposures.matching(package, latest.versions.get(package))
+                for aid in candidates:
                     record = self.advisories[aid]
-                    opening = self.exposures.opened_at(
-                        target, aid, package, len(scans) - 1,
-                        len(self.exposures.revisions[aid]) - 1, self.sequence,
-                    )
-                    self.set_exposure(target, aid, record, record,
-                                      open_exposure(opening, record["severity"]))
-                if latest is not point:
-                    continue
-                for aid in before - after:
-                    record = self.advisories[aid]
-                    self.set_exposure(target, aid, record, record, None)
-            else:
-                for aid in before - after:
-                    record = self.advisories[aid]
-                    self.set_exposure(target, aid, record, record, None)
-                for aid in after - before:
-                    record = self.advisories[aid]
-                    self.set_exposure(target, aid, record, record,
-                                      open_exposure(moment[0], record["severity"]))
+                    exposure = None
+                    if aid in current:
+                        revisions = self.exposures.revisions[aid]
+                        if latest is point and revisions[-1][0] < moment:
+                            existing = self.exposures.by_deployment[target].get(aid)
+                            opening = existing.opened_day if existing is not None else moment[0]
+                        else:
+                            opening = self.exposures.opened_at(
+                                target, aid, package, len(scans) - 1, len(revisions) - 1, self.sequence,
+                            )
+                        exposure = open_exposure(opening, record["severity"])
+                    self.set_exposure(target, aid, record, record, exposure)
+                continue
+            closed, opened = self.exposures.transition(package, old_version, new_version)
+            for aid in closed:
+                record = self.advisories[aid]
+                self.set_exposure(target, aid, record, record, None)
+            for aid in opened:
+                record = self.advisories[aid]
+                self.set_exposure(target, aid, record, record, open_exposure(moment[0], record["severity"]))
+        if affected:
+            timeline.retro(moment[0], self.day, self.sequence, deployment=target, affected=affected)
         self.packages[target] = latest.packages
         self.deployments[target] = dict(self.deployments[target], packages=latest.records,
                                         last_scan_day=latest.moment[0])
@@ -296,7 +319,8 @@ class State:
             plan = reply["plan"]
             upgrades = list(map(describe_package, plan["upgrades"]))
             self.plans[self.day] = dict(plan, upgrades=upgrades)
-            self.follow_through.planned(self.day, upgrades)
+            if self.day >= self.follow_since:
+                self.follow_through.planned(self.day, upgrades)
 
     def exposure_page(self, caller, dep, limit, after, ecosystem, day, cutoff):
         if day != self.day:

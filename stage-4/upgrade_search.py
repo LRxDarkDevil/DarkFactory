@@ -76,8 +76,15 @@ class UpgradeSearch:
         return forced, constraints
 
     def allows(self, moved):
-        result = self.inspect(moved)
-        return result is not None and not result[0]
+        for package, version in moved.items():
+            for requirement in self.catalog.for_version(package, version):
+                other = moved.get(requirement.package, self.current.get(requirement.package))
+                if not requirement.holds(other):
+                    return False
+            for source, requirement in self.incoming.get(package, ()):
+                if source not in moved and not requirement.holds(version):
+                    return False
+        return True
 
     def allows_extension(self, fixed, additions):
         """Check only requirements newly affected by adding to an already valid plan."""

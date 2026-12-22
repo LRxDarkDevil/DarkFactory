@@ -115,3 +115,29 @@ class TestStageFour(unittest.TestCase):
         self.assertEqual(self.exposure()[0]["fix_by"], 49)
         self.assertEqual(self.risk("?as_of=19&known=21"), 1820)
         self.assertEqual(self.risk("?as_of=19&known=22"), 364)
+
+    def test_late_scan_uses_the_range_before_an_amendment(self):
+        self.scan(2, "1.0.0")
+        self.scan(9, "1.0.0")
+        self.post("/advisories/A/amendments", "feed", {
+            "day": 10, "ranges": [{"introduced": None, "fixed": None}],
+        })
+        self.scan(6, "2.0.0")
+        self.assertEqual(self.risk("?as_of=7&known=9"), 364)
+        self.assertEqual(self.risk("?as_of=7&known=10"), 0)
+        self.assertEqual(self.exposure()[0]["opened_day"], 9)
+
+        exported = self.call("GET", "/_test/export", token="")
+        self.call("POST", "/_test/import", exported, "", 204)
+        self.assertEqual(self.risk("?as_of=7&known=10"), 0)
+        self.assertEqual(self.exposure()[0]["opened_day"], 9)
+
+    def test_late_scan_can_be_the_latest_effective_scan(self):
+        self.scan(2, "1.0.0")
+        self.post("/plans", "ops", {"day": 12, "slots": 0}, 201)
+        self.scan(10, "2.0.0")
+        self.assertEqual(self.exposure(), [])
+        self.scan(11, "1.0.0")
+        self.assertEqual(self.exposure()[0]["opened_day"], 11)
+        self.assertEqual(self.exposure("?as_of=10"), [])
+        self.assertEqual(self.exposure("?as_of=10&known=11")[0]["opened_day"], 2)

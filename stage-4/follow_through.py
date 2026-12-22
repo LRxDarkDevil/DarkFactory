@@ -5,6 +5,9 @@ from collections import defaultdict, deque
 from package_versions import package_key, version_key
 
 
+CONFIRMATION_WINDOW = 15
+
+
 class FollowThrough:
     def __init__(self, deployments):
         self.team = {dep: row["team_id"] for dep, row in deployments.items()}
@@ -19,7 +22,7 @@ class FollowThrough:
             by_deployment[dep][package] = version_key(package[0], item["version"])
         for dep, targets in by_deployment.items():
             pending = self.unconfirmed[dep]
-            while pending and pending[0][0] < day - 15:
+            while pending and pending[0][0] < day - CONFIRMATION_WINDOW:
                 pending.popleft()
             pending.append((day, targets))
             totals = self.totals[self.team[dep]].setdefault(day, [0, 0])
@@ -29,7 +32,7 @@ class FollowThrough:
         pending = self.unconfirmed.get(dep)
         if not pending:
             return
-        while pending and pending[0][0] < received_day - 15:
+        while pending and pending[0][0] < received_day - CONFIRMATION_WINDOW:
             pending.popleft()
         confirmed = set()
         for day, targets in reversed(pending):

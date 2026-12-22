@@ -1,7 +1,5 @@
 """Read one effective day with one acceptance-order cutoff."""
 
-from collections import defaultdict
-
 from exposure import contains, days_to_fix, open_exposure, row
 from history import FIELDS
 from package_versions import package_key
@@ -12,20 +10,14 @@ class ReadView:
         self.state = state
         self.day = day
         self.cutoff = cutoff
-        self.advisories = {}
-        self.by_package = defaultdict(list)
-        for aid in state.advisories:
-            metadata = state.exposures.advisory_at(aid, day, cutoff)
-            if metadata is not None and metadata[1]:
-                advisory, _, _ = metadata
-                self.advisories[aid] = metadata
-                self.by_package[package_key(advisory)].append(aid)
-        self.match_cache = {}
+        self.advisories, self.by_package, self.match_cache = state.exposures.on_day(day)
         self.installed_cache = {}
 
     def matching(self, package, version):
         key = (package, version)
         if key not in self.match_cache:
+            if len(self.match_cache) >= 4096:
+                self.match_cache.clear()
             self.match_cache[key] = tuple(aid for aid in self.by_package.get(package, ())
                                           if contains(self.advisories[aid][1], version))
         return self.match_cache[key]
@@ -37,31 +29,23 @@ class ReadView:
             self.installed_cache[deployment] = scan_index, timeline.scans[deployment][scan_index]
         return self.installed_cache[deployment]
 
-    def exposure(self, dep, aid, package, scan_index):
-        advisory, _, revision = self.advisories[aid]
-        opened = self.state.exposures.opened_at(dep, aid, package, scan_index, revision, self.cutoff)
-        return open_exposure(opened, advisory["severity"])
-
-    def exposures(self, dep, ecosystem=None, only_advisory=None, only_packages=None):
+    def exposures(self, dep, ecosystem=None, only_advisories=None):
         index, scan = self.installed(dep)
-        if only_advisory is not None:
-            metadata = self.advisories.get(only_advisory)
-            if metadata is None:
-                return
-            advisory, ranges, _ = metadata
-            package = package_key(advisory)
-            if contains(ranges, scan.versions.get(package)):
-                yield only_advisory, package, index, scan
+        if only_advisories is not None:
+            for aid in only_advisories:
+                metadata = self.advisories.get(aid)
+                if metadata is not None:
+                    advisory, ranges, _ = metadata
+                    package = package_key(advisory)
+                    if contains(ranges, scan.versions.get(package)):
+                        yield aid, package, index, scan
             return
-        versions = scan.versions
-        if only_packages is not None:
-            versions = {package: versions[package] for package in only_packages if package in versions}
-        for package, version in versions.items():
+        for package, version in scan.versions.items():
             if ecosystem is None or package[0] == ecosystem:
                 for aid in self.matching(package, version):
                     yield aid, package, index, scan
 
-    def contribution(self, deployment, aid=None, packages=None):
+    def contribution(self, deployment, advisories):
         count = overdue = exploited = risk = 0
         state = self.state
         day, cutoff = self.day, self.cutoff
@@ -69,11 +53,10 @@ class ReadView:
         scan_index, _ = self.installed(deployment)
         visible = (state.timeline.scan_masks(deployment).visible(cutoff, state.sequence, scan_index)
                    if scan_index >= 12 else None)
-        for found, package, _, _ in self.exposures(deployment, only_advisory=aid, only_packages=packages):
+        for found, package, _, _ in self.exposures(deployment, only_advisories=advisories):
             advisory, _, revision = self.advisories[found]
             count += 1
-            since = advisory["exploited_day"]
-            flagged = since is not None and since <= day
+            flagged = state.exposures.flagged(found, day, cutoff)
             exploited += flagged
             if state.acceptances and state.accepted_until(deployment, found, day) is not None:
                 continue
@@ -102,19 +85,28 @@ class ReadView:
                 continue
             if caller[0] == "team" and state.deployments[dep]["team_id"] != caller[1]:
                 continue
-            via = None
+            via = visible = None
             for aid, package, scan_index, scan in sorted(self.exposures(dep, ecosystem)):
                 if after is not None and (dep, aid) <= after:
                     continue
                 if len(result) == limit:
                     return {"exposures": result, "has_more": True}
-                advisory = self.advisories[aid][0]
-                exposure = self.exposure(dep, aid, package, scan_index)
+                advisory, _, revision = self.advisories[aid]
                 if via is None:
                     via = state.dependencies.via({"packages": scan.records})
+                    if scan_index >= 12:
+                        visible = state.timeline.scan_masks(dep).visible(self.cutoff, state.sequence, scan_index)
+                history = state.exposures
+                if visible is None:
+                    opened = history.opened_at(dep, aid, package, scan_index, revision, self.cutoff)
+                else:
+                    opened = history.opened_from_masks(dep, aid, package, scan_index, revision,
+                                                       self.cutoff, visible)
+                exposure = open_exposure(opened, advisory["severity"])
                 accepted = state.accepted_until(dep, aid, self.day)
+                flagged = state.exposures.flagged(aid, self.day, self.cutoff)
                 result.append(row(dep, advisory, scan.packages[package], exposure,
-                                  self.day, via[package], accepted))
+                                  self.day, via[package], accepted, flagged))
         return {"exposures": result, "has_more": False}
 
 
@@ -129,14 +121,13 @@ def read_summary(state, day, cutoff):
 
     previous = ReadView(state, day, state.timeline.end(day))
     current = ReadView(state, day, cutoff)
-    for dep, packages in deployments.items():
-        add_difference(result, previous.contribution(dep, packages=packages),
-                       current.contribution(dep, packages=packages))
+    for dep, affected in deployments.items():
+        add_difference(result, previous.contribution(dep, affected),
+                       current.contribution(dep, affected))
     for aid in advisories & current.advisories.keys():
-        package = package_key(current.advisories[aid][0])
         for dep in state.deployments:
-            if package not in deployments.get(dep, ()):
-                _, _, flagged, risk = current.contribution(dep, aid)
+            if aid not in deployments.get(dep, ()):
+                _, _, flagged, risk = current.contribution(dep, (aid,))
                 result["exploited_open"] += flagged
                 result["risk"] += risk * 9 // 10
     if len(state.summary_cache) >= 1024:

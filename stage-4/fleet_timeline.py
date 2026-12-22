@@ -1,12 +1,13 @@
 """Effective-day records and acceptance-order cutoffs."""
 
-from bisect import bisect_right, insort_right
+from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import accumulate
 from operator import itemgetter
 
-from package_versions import package_key, version_key
+from package_versions import version_key
 
 
 BASE = (-1, 0)
@@ -19,11 +20,14 @@ class Scan:
     packages: dict
     versions: dict
 
-    @classmethod
-    def from_records(cls, moment, records):
-        packages = {package_key(item): item["version"] for item in records}
-        versions = {pkg: version_key(pkg[0], value) for pkg, value in packages.items()}
-        return cls(moment, records, packages, versions)
+
+def installation(entries):
+    ordered = sorted(entries)
+    records = [{"ecosystem": ecosystem, "package": package, "version": version}
+               for ecosystem, package, version in ordered]
+    packages = {(ecosystem, package): version for ecosystem, package, version in ordered}
+    versions = {pkg: version_key(pkg[0], value) for pkg, value in packages.items()}
+    return records, packages, versions
 
 
 class Timeline:
@@ -34,6 +38,7 @@ class Timeline:
         self.cutoffs = [(0, 0)]
         self.retroactive = defaultdict(list)
         self.masks = {}
+        self.installation = lru_cache(maxsize=4096)(installation)
 
     def accepted(self, day, sequence):
         last_day, _ = self.cutoffs[-1]
@@ -47,10 +52,17 @@ class Timeline:
         return self.cutoffs[index][1]
 
     def scan(self, deployment, moment, records):
-        point = Scan.from_records(moment, records)
-        insort_right(self.scans[deployment], point, key=lambda scan: scan.moment)
+        entries = tuple((item.get("ecosystem", "plain"), item["package"], item["version"]) for item in records)
+        point = Scan(moment, *self.installation(entries))
+        scans = self.scans[deployment]
+        if scans[-1].moment < moment:
+            index = len(scans)
+            scans.append(point)
+        else:
+            index = bisect_right(scans, moment, key=lambda scan: scan.moment)
+            scans.insert(index, point)
         self.masks.pop(deployment, None)
-        return point
+        return point, index
 
     def scan_masks(self, deployment):
         if deployment not in self.masks:
@@ -82,10 +94,10 @@ class Timeline:
     def revise(self, deployment, moment, record):
         self.settings[deployment].append((moment, record))
 
-    def retro(self, first, arrival, sequence, deployment=None, advisory=None, packages=()):
+    def retro(self, first, arrival, sequence, deployment=None, advisory=None, affected=()):
         # A normal end-of-day snapshot already incorporates facts received that day.
         if first < arrival:
-            self.retroactive[arrival].append((sequence, first, deployment, advisory, packages))
+            self.retroactive[arrival].append((sequence, first, deployment, advisory, affected))
 
     def corrections(self, day, cutoff):
         deployments, advisories = defaultdict(set), set()
@@ -93,13 +105,13 @@ class Timeline:
         for arrival, changes in self.retroactive.items():
             if arrival <= day:
                 continue
-            for seq, first, dep, aid, packages in changes:
+            for seq, first, dep, aid, affected in changes:
                 if seq > cutoff:
                     break
                 if day >= first:
                     version = max(version, seq)
                     if dep is not None:
-                        deployments[dep].update(packages)
+                        deployments[dep].update(affected)
                     else:
                         advisories.add(aid)
         return deployments, advisories, version

@@ -1,6 +1,7 @@
 """ASGI entry point for the Stage 4 service."""
 
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -10,8 +11,6 @@ from pathlib import Path
 import uvicorn
 
 from service import Service
-from storage import encode
-
 
 REQUEST_HEADERS = {
     b"authorization": "Authorization",
@@ -29,7 +28,7 @@ def encode_reply(reply):
     status, body = reply
     if body is None:
         return status, [], b""
-    payload = encode(body).encode("utf-8")
+    payload = json.dumps(body, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("utf-8")
     return status, [JSON_HEADER, (b"content-length", str(len(payload)).encode())], payload
 
 

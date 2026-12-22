@@ -23,6 +23,7 @@ class Exposure:
     fix_by: int
 
 
+@lru_cache(maxsize=16384)
 def open_exposure(day, severity):
     return Exposure(day, day + days_to_fix(severity))
 
@@ -42,8 +43,10 @@ def contains(compiled, version):
     )
 
 
-def row(deployment, advisory, version, exposure, day, via, accepted_until):
-    since = advisory["exploited_day"]
+def row(deployment, advisory, version, exposure, day, via, accepted_until, flagged=None):
+    if flagged is None:
+        since = advisory["exploited_day"]
+        flagged = since is not None and since <= day
     return {
         "deployment_id": deployment,
         "advisory_id": advisory["advisory_id"],
@@ -53,7 +56,7 @@ def row(deployment, advisory, version, exposure, day, via, accepted_until):
         "via": via,
         "opened_day": exposure.opened_day,
         "fix_by": exposure.fix_by,
-        "exploited": since is not None and since <= day,
+        "exploited": flagged,
         "overdue": accepted_until is None and day > exposure.fix_by,
         "accepted_until": accepted_until,
     }
@@ -67,7 +70,10 @@ class ExposureIndex:
         self.ranges = {}
         self.revisions = defaultdict(list)
         self.flags = {}
+        self.prior_ranges = defaultdict(list)
         self.matches = {}
+        self.transitions = {}
+        self.daily = {}
         self.timeline = timeline
 
     def revise(self, record, moment):
@@ -78,9 +84,16 @@ class ExposureIndex:
         ranges = () if record["withdrawn_day"] is not None else compile_ranges(
             package[0], record["ranges"],
         )
+        previous = self.ranges.get(aid)
+        if previous is not None and previous != ranges:
+            self.prior_ranges[package].append((moment, aid, previous))
         self.ranges[aid] = ranges
         self.revisions[aid].append((moment, (record, ranges)))
         self.matches.pop(package, None)
+        self.transitions.pop(package, None)
+        for day in tuple(self.daily):
+            if day >= moment[0]:
+                del self.daily[day]
 
     def matching(self, package, version):
         matches = self.matches.setdefault(package, {})
@@ -88,6 +101,27 @@ class ExposureIndex:
             matches[version] = {aid for aid in self.by_package.get(package, ())
                                 if contains(self.ranges[aid], version)}
         return matches[version]
+
+    def transition(self, package, old, new):
+        transitions = self.transitions.setdefault(package, {})
+        pair = (old, new)
+        if pair not in transitions:
+            before, after = self.matching(package, old), self.matching(package, new)
+            if len(transitions) >= 256:
+                transitions.clear()
+            transitions[pair] = before - after, after - before
+        return transitions[pair]
+
+    def affected_by_late_scan(self, package, old, new, moment):
+        # Include old ranges that the scan can cross even if the latest ranges
+        # cover both versions alike. An extra candidate is safe to recompute.
+        affected = self.matching(package, old) ^ self.matching(package, new)
+        for revision, aid, ranges in reversed(self.prior_ranges.get(package, ())):
+            if revision <= moment:
+                break
+            if contains(ranges, old) != contains(ranges, new):
+                affected.add(aid)
+        return affected
 
     def put(self, dep, aid, exposure):
         if exposure is None:
@@ -100,14 +134,27 @@ class ExposureIndex:
     def revision_index(self, aid, day):
         return bisect_right(self.revisions[aid], day, key=lambda item: item[0][0]) - 1
 
-    def advisory_at(self, aid, day, cutoff):
-        index = self.revision_index(aid, day)
-        if index < 0:
-            return None
-        record, ranges = self.revisions[aid][index][1]
+    def on_day(self, day):
+        if day in self.daily:
+            return self.daily[day]
+        advisories = {}
+        by_package = defaultdict(list)
+        for aid in self.revisions:
+            index = self.revision_index(aid, day)
+            if index >= 0:
+                record, ranges = self.revisions[aid][index][1]
+                if ranges:
+                    advisories[aid] = (record, ranges, index)
+                    by_package[package_key(record)].append(aid)
+        if len(self.daily) >= 256:
+            self.daily.pop(next(iter(self.daily)))
+        result = advisories, by_package, {}
+        self.daily[day] = result
+        return result
+
+    def flagged(self, aid, day, cutoff):
         flag = self.flags.get(aid)
-        since = flag[1] if flag and flag[0] <= cutoff else None
-        return dict(record, exploited_day=since), ranges, index
+        return flag is not None and flag[0] <= cutoff and flag[1] <= day
 
     def opened_at(self, dep, aid, package, scan_index, revision_index, cutoff):
         scans, revisions = self.timeline.scans[dep], self.revisions[aid]

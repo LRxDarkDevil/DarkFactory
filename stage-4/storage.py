@@ -7,6 +7,7 @@ import json
 import sqlite3
 import zlib
 
+from follow_through import CONFIRMATION_WINDOW
 from routes import resolve
 from state import EMPTY_RESET, State
 from validation import APIError, integer, require, reset
@@ -38,21 +39,31 @@ def decode(value):
     return json.loads(value, object_pairs_hook=pairs, parse_constant=invalid_constant)
 
 
-def replay(state, event, encoded_body=None):
+def replay(state, event):
     caller, path, key, body, status, reply = event
     if status in (200, 201):
         route, target = resolve("POST", path)
         state.apply(route.name, target, body, reply)
     state.replies[(tuple(caller), key)] = (
-        path, encode(body) if encoded_body is None else encoded_body, status, reply,
+        path, body, status, reply,
     )
 
 
-def restore(initial, events, history_floor=0):
-    state = State(initial, history_floor)
+def restore(initial, events, history_floor=0, follow_since=0):
+    state = State(initial, history_floor, follow_since)
     for event in events:
         replay(state, event)
     return state
+
+
+def follow_through_start(encoded):
+    # The last accepted event can be a late scan, making this a lower bound.
+    # No future plan or confirmation can use targets older than this window.
+    for item in reversed(encoded):
+        _, _, _, body, status, _ = json.loads(item)
+        if status in (200, 201):
+            return max(0, body["day"] - CONFIRMATION_WINDOW)
+    return 0
 
 
 def checksum_journal(initial, encoded, format_name, floor):
@@ -120,7 +131,7 @@ def read_document(document):
             require(hmac.compare_digest(checksum, expected_checksum))
             events = journal
 
-        candidate = restore(initial, events, floor)
+        candidate = restore(initial, events, floor, follow_through_start(encoded))
         if format_name not in history_formats:
             candidate.history_floor = candidate.day
         candidate.import_floor = (integer(document["import_floor"], 0, candidate.day)
@@ -145,13 +156,14 @@ class Store:
         row = self.db.execute("SELECT body FROM configuration WHERE id=1").fetchone()
         config = decode(row[0]) if row else {"reset": EMPTY_RESET, "history_floor": 0}
         self.events = [event for event, in self.db.execute("SELECT event FROM journal ORDER BY id")]
-        self.state = restore(config["reset"], map(json.loads, self.events), config["history_floor"])
+        self.state = restore(config["reset"], map(json.loads, self.events), config["history_floor"],
+                             follow_through_start(self.events))
         self.state.import_floor = config.get("import_floor", 0)
 
-    def record(self, event, encoded_body):
+    def record(self, event):
         encoded = encode(event)
         self.db.execute("INSERT INTO journal (event) VALUES (?)", (encoded,))
-        replay(self.state, event, encoded_body)
+        replay(self.state, event)
         self.events.append(encoded)
 
     def replace(self, state, encoded):
@@ -160,8 +172,9 @@ class Store:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO configuration (id, body) VALUES (1, ?)",
                             (encode(config),))
-            self.db.execute("DELETE FROM journal")
-            self.db.executemany("INSERT INTO journal (event) VALUES (?)",
-                                ((event,) for event in encoded))
+            if encoded != self.events:
+                self.db.execute("DELETE FROM journal")
+                self.db.executemany("INSERT INTO journal (event) VALUES (?)",
+                                    ((event,) for event in encoded))
         self.state = state
         self.events = encoded
