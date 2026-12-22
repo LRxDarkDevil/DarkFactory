@@ -135,6 +135,23 @@ def past(i, rng):
             request("GET", f"/deployments/d{d:03}", OPS, as_of=day)][i % 6]
 
 
+def roomy(s, model) -> list:
+    """Plans with far more slots than upgrades, a week long: with all but 60 deployments frozen
+    fewer than 1,000 upgrades are possible, so rule 4 binds every plan. Returns what was late."""
+    first, plans = DAYS + 7, []
+    freezes = [{"deployment_id": f"d{i:03}", "from": first, "until": first + 6, "day": first}
+               for i in range(60, DEPLOYMENTS)]
+    took = flood(s, [request("POST", "/freezes", OPS, body, f"freeze{i}")
+                     for i, body in enumerate(freezes)])
+    for i, body in enumerate(freezes):
+        assert model.answer("POST", "/freezes", OPS, body, f"freeze{i}")[0] == 201
+    took += flood(s, [request("POST", "/plans", OPS, {"day": first + i, "slots": 1000}, f"room{i}")
+                      for i in range(7)], 1, plans)
+    assert len(plans) == 7 and all([judge(model, plan) for plan in plans])
+    print("upgrades with room to spare:", [len(plan["upgrades"]) for plan in plans])
+    return report("roomy", took)
+
+
 def test_whole_history(connection):
     s, rng = connection, random.Random(5)
     began = time.perf_counter()
@@ -147,15 +164,16 @@ def test_whole_history(connection):
         request("POST", "/plans", OPS, {"day": DAYS + i, "slots": slots}, f"late{i}")
         for i, slots in enumerate((36, 0, 1000, 5, 1000, 36, 1000))], 1, plans))
     judged += sum([judge(model, plan) for plan in plans])
-    assert judged, "every plan was full: completeness was never judged"
+    print(f"{judged} plans of the whole fleet had slots left")
+    late += roomy(s, model)
     late += report("50 past", flood(s, [past(i, rng) for i in range(1200)]))
     late += report("50 sums", flood(s, [request("GET", "/summary", OPS, as_of=i % DAYS)
                                         for i in range(400)]))
     mixed = [past(i, rng) if i % 3 else request(
         "POST", f"/deployments/d{i % DEPLOYMENTS:03}/changes", OPS,
-        {"day": 190, "criticality": 1 + i % 5}, f"x{i}") if i % 2 else
+        {"day": 200, "criticality": 1 + i % 5}, f"x{i}") if i % 2 else
         request("GET", "/exposures", OPS, limit=500) for i in range(900)]
-    mixed.insert(450, request("POST", "/plans", OPS, {"day": 190, "slots": 1000}, "x-plan"))
+    mixed.insert(450, request("POST", "/plans", OPS, {"day": 200, "slots": 1000}, "x-plan"))
     late += report("50 mixed", flood(s, mixed))
 
     def memory():
