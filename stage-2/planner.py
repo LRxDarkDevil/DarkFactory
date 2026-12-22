@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
 from itertools import accumulate
 
-from versions import package_key, version_key
+from package_versions import package_key, version_key
 
 
 @dataclass(slots=True)

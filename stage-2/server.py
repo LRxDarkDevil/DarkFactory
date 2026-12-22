@@ -1,9 +1,10 @@
-"""ASGI entry point for the Stage 1 service."""
+"""ASGI entry point for the Stage 2 service."""
 
 import asyncio
 import os
 import sys
 from concurrent.futures import Future
+from pathlib import Path
 
 import uvicorn
 
@@ -16,6 +17,11 @@ REQUEST_HEADERS = {
     b"idempotency-key": "Idempotency-Key",
 }
 JSON_HEADER = (b"content-type", b"application/json")
+DASHBOARD_ASSETS = (
+    ("/dashboard", "dashboard.html", b"text/html; charset=utf-8"),
+    ("/dashboard.css", "dashboard.css", b"text/css; charset=utf-8"),
+    ("/dashboard.js", "dashboard.js", b"text/javascript; charset=utf-8"),
+)
 
 
 def encode_reply(reply):
@@ -29,6 +35,8 @@ def encode_reply(reply):
 class Application:
     def __init__(self, service):
         self.service = service
+        self.assets = {url: (Path(__file__).with_name(filename).read_bytes(), mime)
+                       for url, filename, mime in DASHBOARD_ASSETS}
 
     async def __call__(self, scope, receive, send):
         body = bytearray()
@@ -50,7 +58,13 @@ class Application:
                 headers.setdefault(REQUEST_HEADERS[name], value.decode("latin-1"))
 
         args = (method, url, headers, body)
-        if path.startswith("/_test/"):
+        if method == "GET" and path in self.assets:
+            status = 200
+            payload, mime = self.assets[path]
+            response_headers = [(b"content-type", mime), (b"content-length", str(len(payload)).encode()),
+                                (b"content-security-policy", b"default-src 'self'; base-uri 'none'; form-action 'none'"),
+                                (b"x-content-type-options", b"nosniff")]
+        elif path.startswith("/_test/"):
             # Transferring a full fleet can require substantial JSON and disk work.
             status, response_headers, payload = await asyncio.to_thread(self.transfer, args)
         else:

@@ -1,6 +1,6 @@
 import unittest
 
-from versions import version_key
+from package_versions import version_key
 
 
 class TestVersionOrder(unittest.TestCase):

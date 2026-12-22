@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from versions import package_key, version_key
+from package_versions import package_key, version_key
 
 
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))

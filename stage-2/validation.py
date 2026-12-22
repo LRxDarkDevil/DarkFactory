@@ -1,7 +1,7 @@
 """Strict JSON validation for the Stage 2 HTTP contract."""
 
 import re
-from versions import ECOSYSTEMS, version_key
+from package_versions import ECOSYSTEMS, version_key
 
 
 class APIError(Exception):

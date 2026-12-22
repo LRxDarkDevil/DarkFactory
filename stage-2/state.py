@@ -6,7 +6,7 @@ from functools import cached_property
 from exposure import ExposureIndex, RiskIndex, row
 from planner import make_upgrades
 from validation import APIError
-from versions import describe_package, package_key, version_key
+from package_versions import describe_package, package_key, version_key
 
 
 EMPTY_RESET = {"teams": [], "deployments": [], "feed_token": None,

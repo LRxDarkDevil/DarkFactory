@@ -7,6 +7,7 @@ docker build -t exposure-stage-2 . && docker run --name exposure-stage-2 -e PORT
 ```
 
 Check that the service is ready with a GET request to http://localhost:8080/health.
+Open http://localhost:8080/dashboard and enter the operations token to view the fleet.
 State is stored in SQLite inside the container. Restart the same container with
 `docker start exposure-stage-2` to keep the state.
 
