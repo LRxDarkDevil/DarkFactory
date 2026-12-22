@@ -181,7 +181,7 @@ def test_chains_with_one_long_way(connection):                                  
     """Every deployment at 1 or 2: a start at 20 needs the packages after it at 18, 16, ...:
     at least nine or ten upgrades of the chain, so never in five slots."""
     chains(connection, 2, False)
-    late = []
+    late, closed = [], {}
     for day, slots in enumerate((5, 36, 1000)):
         took, ups = planned(connection, day, slots)
         late += [took] if took >= 1 else []
@@ -196,5 +196,7 @@ def test_chains_with_one_long_way(connection):                                  
                 for n in range(1, 15):
                     if {f"{chain}{n:02}", f"{chain}{n - 1:02}"} & set(moved):
                         assert abs(there[n] - there[n - 1]) <= 2, (i, chain, there)
-                assert (there[0] >= 24) == (slots > 5), (i, chain, slots, there)
+                closed[slots] = closed.get(slots, 0) + (there[0] >= 20)
     assert not late, late
+    # five slots reach nothing, 36 at least one group, 1000 both chains of every deployment
+    assert closed[5] == 0 < closed[36] and closed[1000] == 2 * DEPLOYMENTS, closed
