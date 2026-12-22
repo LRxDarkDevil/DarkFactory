@@ -1,9 +1,11 @@
 """Durable journal and portable transfer format."""
 
+import base64
 import hashlib
 import hmac
 import json
 import sqlite3
+import zlib
 
 from routes import resolve
 from state import EMPTY_RESET, State
@@ -12,7 +14,8 @@ from validation import APIError, integer, require, reset
 
 STAGE_1_FORMAT = "exposure-stage-1/journal/1"
 STAGE_2_FORMAT = "exposure-stage-2/journal/1"
-FORMAT = "exposure-stage-3/journal/1"
+LEGACY_FORMAT = "exposure-stage-3/journal/1"
+FORMAT = "exposure-stage-3/journal/2"
 
 
 def encode(value):
@@ -54,7 +57,7 @@ def restore(initial, events, history_floor=0):
 def checksum_journal(initial, encoded, format_name, floor):
     digest = hashlib.sha256()
     prefix = '{"format":' + encode(format_name)
-    if format_name == FORMAT:
+    if format_name == LEGACY_FORMAT:
         prefix += ',"history_floor":' + encode(floor)
     digest.update((prefix + ',"journal":[').encode())
     for index, event in enumerate(encoded):
@@ -65,9 +68,18 @@ def checksum_journal(initial, encoded, format_name, floor):
     return digest.hexdigest()
 
 
+def compact_document(initial, encoded, floor):
+    journal = zlib.compress("\n".join(encoded).encode("ascii"), level=1)
+    contents = {"format": FORMAT, "reset": initial, "history_floor": floor,
+                "journal": base64.b64encode(journal).decode("ascii")}
+    return dict(contents, checksum=hashlib.sha256(encode(contents).encode()).hexdigest())
+
+
 def export_document(initial, events, format_name=FORMAT, history_floor=0):
-    contents = {"format": format_name, "reset": initial, "journal": events}
     if format_name == FORMAT:
+        return compact_document(initial, map(encode, events), history_floor)
+    contents = {"format": format_name, "reset": initial, "journal": events}
+    if format_name == LEGACY_FORMAT:
         contents["history_floor"] = history_floor
     checksum = checksum_journal(initial, map(encode, events), format_name, history_floor)
     return dict(contents, checksum=checksum)
@@ -77,27 +89,40 @@ def read_document(document):
     try:
         require(type(document) is dict)
         format_name = document["format"]
-        require(format_name in (FORMAT, STAGE_2_FORMAT, STAGE_1_FORMAT))
+        history_formats = (FORMAT, LEGACY_FORMAT)
+        require(format_name in (*history_formats, STAGE_2_FORMAT, STAGE_1_FORMAT))
         expected = {"format", "reset", "journal", "checksum"}
-        if format_name == FORMAT:
+        if format_name in history_formats:
             expected.add("history_floor")
         require(document.keys() == expected)
-        initial, events = document["reset"], document["journal"]
-        require(type(events) is list)
+        initial, journal = document["reset"], document["journal"]
         floor = integer(document.get("history_floor", 0))
         checksum = document["checksum"]
         require(type(checksum) is str and checksum.isascii())
-        encoded = list(map(encode, events))
-        expected_checksum = checksum_journal(initial, encoded, format_name, floor)
-        require(hmac.compare_digest(checksum, expected_checksum))
         if initial != EMPTY_RESET:
             reset(initial)
+
+        if format_name == FORMAT:
+            require(type(journal) is str)
+            contents = {key: value for key, value in document.items() if key != "checksum"}
+            expected_checksum = hashlib.sha256(encode(contents).encode()).hexdigest()
+            require(hmac.compare_digest(checksum, expected_checksum))
+            packed = base64.b64decode(journal, validate=True)
+            encoded = zlib.decompress(packed).decode("ascii").splitlines()
+            events = map(json.loads, encoded)
+        else:
+            require(type(journal) is list)
+            encoded = list(map(encode, journal))
+            expected_checksum = checksum_journal(initial, encoded, format_name, floor)
+            require(hmac.compare_digest(checksum, expected_checksum))
+            events = journal
+
         candidate = restore(initial, events, floor)
-        if format_name != FORMAT:
+        if format_name not in history_formats:
             candidate.history_floor = candidate.day
         require(candidate.history_floor <= candidate.day)
-        return candidate, events, encoded
-    except (AttributeError, KeyError, IndexError, ValueError, TypeError, RecursionError):
+        return candidate, encoded
+    except (AttributeError, KeyError, IndexError, ValueError, TypeError, RecursionError, zlib.error):
         raise APIError(422, "validation_failed", "Invalid state transfer document") from None
 
 
@@ -114,15 +139,16 @@ class Store:
     def reload(self):
         row = self.db.execute("SELECT body FROM configuration WHERE id=1").fetchone()
         config = decode(row[0]) if row else {"reset": EMPTY_RESET, "history_floor": 0}
-        self.events = [decode(event) for event, in self.db.execute("SELECT event FROM journal ORDER BY id")]
-        self.state = restore(config["reset"], self.events, config["history_floor"])
+        self.events = [event for event, in self.db.execute("SELECT event FROM journal ORDER BY id")]
+        self.state = restore(config["reset"], map(json.loads, self.events), config["history_floor"])
 
     def record(self, event, encoded_body):
-        self.db.execute("INSERT INTO journal (event) VALUES (?)", (encode(event),))
+        encoded = encode(event)
+        self.db.execute("INSERT INTO journal (event) VALUES (?)", (encoded,))
         replay(self.state, event, encoded_body)
-        self.events.append(event)
+        self.events.append(encoded)
 
-    def replace(self, state, events, encoded):
+    def replace(self, state, encoded):
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO configuration (id, body) VALUES (1, ?)",
                             (encode({"reset": state.initial, "history_floor": state.history_floor}),))
@@ -130,4 +156,4 @@ class Store:
             self.db.executemany("INSERT INTO journal (event) VALUES (?)",
                                 ((event,) for event in encoded))
         self.state = state
-        self.events = events
+        self.events = encoded

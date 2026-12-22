@@ -167,6 +167,9 @@ class Planning:
         self.state = state
         self.day = day
         self.slots = slots
+        # Large plans spend more work assembling and serializing each selected group.
+        self.speculative_limit = SPECULATIVE_COMPONENT_LIMIT // 3 if slots > 100 else SPECULATIVE_COMPONENT_LIMIT
+        self.completion_limit = EXACT_COMPLETION_LIMIT // 4 if slots > 100 else EXACT_COMPLETION_LIMIT
         self.paid = set()
         self.shared_paid = defaultdict(set)
         self.coverage = {}
@@ -261,7 +264,7 @@ class Planning:
                         continue
                     key = (component, package, target)
                     if key not in self.bundles:
-                        if speculative >= SPECULATIVE_COMPONENT_LIMIT:
+                        if speculative >= self.speculative_limit:
                             self.searches_deferred = True
                             continue
                         speculative += 1
@@ -380,7 +383,7 @@ class Planning:
                     if package not in self.related:
                         self.add(dep, {package: targets[0]})
                         continue
-                    if exact >= EXACT_COMPLETION_LIMIT and self.searches_deferred and not fallback:
+                    if exact >= self.completion_limit and self.searches_deferred and not fallback:
                         fallback = True
                         before = len(self.paid)
                         self.fill_safe()

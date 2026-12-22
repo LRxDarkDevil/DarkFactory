@@ -7,7 +7,7 @@ from threading import Lock, Thread
 
 from routes import exposure_args, historical_day, issue, resolve, split
 from state import State
-from storage import Store, decode, encode, export_document, read_document
+from storage import Store, compact_document, decode, encode, read_document
 from validation import APIError, require, reset, validate
 
 
@@ -98,7 +98,7 @@ class Service:
                     initial = self.store.state.initial
                     history_floor = self.store.state.history_floor
                     events = self.store.events.copy()
-                return 200, export_document(initial, events, history_floor=history_floor)
+                return 200, compact_document(initial, events, history_floor)
             if route and route.name in ("reset", "import"):
                 return self.replace(route.name, self.parse(raw_body))
             args = (route, target, method, path, query, headers, raw_body)
@@ -123,11 +123,11 @@ class Service:
     def replace(self, operation, body):
         if operation == "reset":
             reset(body)
-            state, events, encoded = State(body), [], []
+            state, events = State(body), []
         else:
-            state, events, encoded = read_document(body)
+            state, events = read_document(body)
         with self.lock:
-            self.store.replace(state, events, encoded)
+            self.store.replace(state, events)
         return 204, None
 
     def authorized(self, route, target, method, path, query, headers, raw_body):
