@@ -23,6 +23,7 @@ ROUTES = {
     ("POST", "/releases"): Route("release", ("feed",)),
     ("POST", "/yanks"): Route("yank", ("feed",)),
     ("POST", "/freezes"): Route("freeze", ("ops", "team")),
+    ("POST", "/acceptances"): Route("acceptance", ("ops", "team")),
     ("POST", "/advisories"): Route("advisory", ("feed",)),
     ("GET", "/exposures"): Route("exposures", ("ops", "team")),
     ("GET", "/summary"): Route("summary", ("ops",)),
@@ -32,6 +33,8 @@ ROUTES = {
     ("POST", "/deployments/{}/changes"): Route("change", ("ops",), "deployment"),
     ("GET", "/advisories/{}"): Route("read_advisory", ("ops",), "advisory"),
     ("POST", "/advisories/{}/exploited"): Route("exploited", ("feed",), "advisory"),
+    ("POST", "/advisories/{}/amendments"): Route("amendment", ("feed",), "advisory"),
+    ("POST", "/advisories/{}/withdrawal"): Route("withdrawal", ("feed",), "advisory"),
 }
 
 
@@ -57,8 +60,8 @@ def exposure_args(state, caller, query):
     dep = values.get("deployment_id", [None])[0]
     if dep is not None:
         state.deployment(dep, caller)
-    require(values.keys() <= {"deployment_id", "limit", "after", "ecosystem", "as_of"})
-    require(all(len(group) == 1 for group in values.values()))
+    require(values.keys() <= {"deployment_id", "limit", "after", "ecosystem", "as_of", "known"})
+    require(all(len(group) == 1 for key, group in values.items() if key not in ("as_of", "known")))
 
     limit_text = values.get("limit", ["100"])[0]
     require(re.fullmatch(r"[0-9]+", limit_text))
@@ -69,7 +72,7 @@ def exposure_args(state, caller, query):
         require(len(parts) == 2)
         after = tuple(matching(part, ID) for part in parts)
     kind = ecosystem(values["ecosystem"][0]) if "ecosystem" in values else None
-    return dep, limit, after, kind, requested_day(state, values)
+    return dep, limit, after, kind, *read_time(state, values)
 
 
 def requested_day(state, values):
@@ -80,8 +83,25 @@ def requested_day(state, values):
     return integer(int(days[0]), state.history_floor, state.day)
 
 
+def read_time(state, values):
+    day = requested_day(state, values)
+    if "known" not in values:
+        return day, state.sequence
+    known = values["known"]
+    require("as_of" in values and len(known) == 1 and re.fullmatch(r"[0-9]+", known[0]))
+    last = integer(int(known[0]), max(day, state.import_floor), state.day)
+    return day, state.timeline.end(last)
+
+
 def historical_day(state, query):
-    return requested_day(state, parse_qs(query, keep_blank_values=True))
+    values = parse_qs(query, keep_blank_values=True)
+    day = requested_day(state, values)
+    require("known" not in values)
+    return day
+
+
+def summary_time(state, query):
+    return read_time(state, parse_qs(query, keep_blank_values=True))
 
 
 def issue(status, code, message):

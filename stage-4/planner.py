@@ -28,6 +28,7 @@ class Coverage:
     preferred: set
     numbers: list
     legal: list
+    advisory_bits: dict
 
 
 def release_coverage(state, package):
@@ -37,7 +38,9 @@ def release_coverage(state, package):
     starts = defaultdict(list)
     ends = defaultdict(list)
     spans = {}
+    advisory_bits = {}
     for index, aid in enumerate(state.exposures.by_package.get(package, ())):
+        advisory_bits[aid] = 1 << index
         intervals = sorted(
             (0 if start is None else bisect_left(numbers, start),
              len(versions) if stop is None else bisect_left(numbers, stop))
@@ -85,7 +88,7 @@ def release_coverage(state, package):
     # Keep broadly safe targets and retain every deployment's own best target.
     preferred = set(sorted(frontier, key=lambda i: (masks[i].bit_count(), -i))[:SHARED_TARGET_LIMIT])
     return Coverage(versions, {number: i for i, number in enumerate(numbers)},
-                    spans, masks, sorted(frontier), preferred, numbers, legal)
+                    spans, masks, sorted(frontier), preferred, numbers, legal, advisory_bits)
 
 
 def score_per_day(advisory, day, horizon):
@@ -121,22 +124,27 @@ class TargetCosts:
                 delta[stop] -= weight
         return list(accumulate(delta))
 
-    def costs(self, current_exposures, day):
+    def costs(self, current_exposures, day, accepted):
         last_day = day + self.horizon - 1
-        overdue = []
+        adjustments = []
         for aid in self.coverage.spans:
             exposure = current_exposures.get(aid)
-            if exposure is not None and exposure.fix_by < last_day:
-                overdue.append((aid, min(self.horizon, last_day - exposure.fix_by)))
-        key = tuple(overdue)
+            if exposure is None:
+                continue
+            until = accepted.get(aid, day - 1)
+            inactive = min(self.horizon, max(0, until - day + 1))
+            overdue = max(0, last_day - max(day - 1, until, exposure.fix_by))
+            difference = 4 * overdue - inactive
+            if difference:
+                adjustments.append((aid, difference))
+        key = tuple(adjustments)
         if key not in self.adjusted:
-            extra = self.accumulate((aid, 4 * days * self.risk[aid]) for aid, days in key)
+            extra = self.accumulate((aid, days * self.risk[aid]) for aid, days in key)
             self.adjusted[key] = [base + add for base, add in zip(self.base, extra)]
         return self.adjusted[key]
 
-    def choices(self, index, costs, plain):
+    def choices(self, index, costs, plain, mask):
         coverage = self.coverage
-        mask = coverage.masks[index]
         first = bisect_right(coverage.targets, index)
         # Cost vectors are retained in adjusted for the lifetime of this search.
         key = (first, mask, id(costs))
@@ -152,12 +160,11 @@ class TargetCosts:
         self.options[key] = eligible
         return eligible
 
-    def ranked_targets(self, index, costs, exact):
+    def ranked_targets(self, index, costs, exact, mask):
         coverage = self.coverage
         key = id(costs)
         if key not in self.rankings:
             self.rankings[key] = sorted(coverage.legal, key=lambda i: (costs[i], -i))
-        mask = coverage.masks[index]
         eligible = (target for target in self.rankings[key]
                     if target > index and mask & ~coverage.masks[target])
         return list(eligible if exact else islice(eligible, 5))
@@ -196,8 +203,14 @@ class Planning:
         self.related = {package for package, _ in state.dependencies.by_release}
         self.related.update(req.package for requirements in state.dependencies.by_release.values()
                             for req in requirements)
+        self.accepted = {
+            dep: {aid: until for aid in state.exposures.by_deployment[dep]
+                  if (until := state.accepted_until(dep, aid, day)) is not None}
+            for dep in self.available
+        }
         self.open_packages = {
-            dep: sorted({package_key(state.advisories[aid]) for aid in state.exposures.by_deployment[dep]})
+            dep: sorted({package_key(state.advisories[aid])
+                         for aid in state.exposures.by_deployment[dep].keys() - self.accepted[dep].keys()})
             for dep in self.available
         }
 
@@ -219,7 +232,7 @@ class Planning:
             if group not in self.cost_models:
                 self.cost_models[group] = TargetCosts(self.state, self.releases(package), horizon)
             exposures = self.state.exposures.by_deployment[dep]
-            self.fleet_costs[key] = self.cost_models[group].costs(exposures, self.day)
+            self.fleet_costs[key] = self.cost_models[group].costs(exposures, self.day, self.accepted[dep])
         return self.fleet_costs[key]
 
     def targets(self, dep, package, exact=False):
@@ -227,12 +240,17 @@ class Planning:
         index = coverage.positions[self.context(dep).current[package]]
         if not coverage.legal or index >= coverage.legal[-1]:
             return []
+        mask = coverage.masks[index]
+        for aid in self.accepted[dep]:
+            mask &= ~coverage.advisory_bits.get(aid, 0)
+        if not mask:
+            return []
         costs = self.costs(dep, package)
         model = self.cost_models[package, self.horizons[dep]]
         if package not in self.related:
-            indices = model.choices(index, costs, package[0] == "plain")
+            indices = model.choices(index, costs, package[0] == "plain", mask)
         else:
-            indices = model.ranked_targets(index, costs, exact)
+            indices = model.ranked_targets(index, costs, exact, mask)
         return [coverage.numbers[i] for i in indices]
 
     def gain(self, dep, moves):

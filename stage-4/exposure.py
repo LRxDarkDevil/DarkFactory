@@ -1,13 +1,20 @@
-"""Exposure membership, lifecycle and risk."""
+"""Exposure membership, history, and representation."""
 
-from array import array
 from bisect import bisect_right
-from dataclasses import dataclass, field
+from collections import defaultdict
+from dataclasses import dataclass
+from functools import lru_cache
+from operator import itemgetter
 
 from package_versions import package_key, version_key
 
 
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
+
+
+@lru_cache(maxsize=101)
+def days_to_fix(severity):
+    return next(days for floor, days in BANDS if severity >= floor)
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,8 +24,7 @@ class Exposure:
 
 
 def open_exposure(day, severity):
-    allowance = next(days for floor, days in BANDS if severity >= floor)
-    return Exposure(day, day + allowance)
+    return Exposure(day, day + days_to_fix(severity))
 
 
 def compile_ranges(ecosystem, ranges):
@@ -30,13 +36,16 @@ def compile_ranges(ecosystem, ranges):
 
 
 def contains(compiled, version):
-    return any((start is None or start <= version) and (end is None or version < end)
-               for start, end in compiled)
+    return version is not None and any(
+        (start is None or start <= version) and (end is None or version < end)
+        for start, end in compiled
+    )
 
 
-def row(deployment_id, advisory, version, exposure, day, via):
+def row(deployment, advisory, version, exposure, day, via, accepted_until):
+    since = advisory["exploited_day"]
     return {
-        "deployment_id": deployment_id,
+        "deployment_id": deployment,
         "advisory_id": advisory["advisory_id"],
         "ecosystem": advisory["ecosystem"],
         "package": advisory["package"],
@@ -44,88 +53,74 @@ def row(deployment_id, advisory, version, exposure, day, via):
         "via": via,
         "opened_day": exposure.opened_day,
         "fix_by": exposure.fix_by,
-        "exploited": advisory["exploited_day"] is not None and advisory["exploited_day"] <= day,
-        "overdue": day > exposure.fix_by,
+        "exploited": since is not None and since <= day,
+        "overdue": accepted_until is None and day > exposure.fix_by,
+        "accepted_until": accepted_until,
     }
 
 
-@dataclass(slots=True)
-class ClosedIntervals:
-    opened: array = field(default_factory=lambda: array("I"))
-    closed: array = field(default_factory=lambda: array("I"))
-
-
 class ExposureIndex:
-    def __init__(self, deployments):
+    def __init__(self, deployments, timeline):
         self.by_deployment = {dep: {} for dep in deployments}
-        self.closed = {dep: {} for dep in deployments}
-        self.days = [0]
-        self.ordinals = {0: 0}
-        self.by_package = {}
+        self.by_advisory = defaultdict(dict)
+        self.by_package = defaultdict(list)
         self.ranges = {}
+        self.revisions = defaultdict(list)
+        self.flags = {}
         self.matches = {}
+        self.timeline = timeline
 
-    def advance(self, day):
-        if day != self.days[-1]:
-            self.ordinals[day] = len(self.days)
-            self.days.append(day)
-
-    def at(self, deployment, advisory, day, severity):
-        current = self.by_deployment[deployment].get(advisory)
-        if current is not None and current.opened_day <= day:
-            return current
-        closed = self.closed[deployment].get(advisory)
-        if closed is not None:
-            day_index = bisect_right(self.days, day) - 1
-            index = bisect_right(closed.opened, day_index) - 1
-            if index >= 0 and day_index < closed.closed[index]:
-                return open_exposure(self.days[closed.opened[index]], severity)
-        return None
+    def revise(self, record, moment):
+        aid = record["advisory_id"]
+        package = package_key(record)
+        if aid not in self.ranges:
+            self.by_package[package].append(aid)
+        ranges = () if record["withdrawn_day"] is not None else compile_ranges(
+            package[0], record["ranges"],
+        )
+        self.ranges[aid] = ranges
+        self.revisions[aid].append((moment, (record, ranges)))
+        self.matches.pop(package, None)
 
     def matching(self, package, version):
-        package_matches = self.matches.setdefault(package, {})
-        number = version_key(package[0], version)
-        if number not in package_matches:
-            package_matches[number] = {
-                aid for aid in self.by_package.get(package, ())
-                if contains(self.ranges[aid], number)
-            }
-        return package_matches[number]
+        matches = self.matches.setdefault(package, {})
+        if version not in matches:
+            matches[version] = {aid for aid in self.by_package.get(package, ())
+                                if contains(self.ranges[aid], version)}
+        return matches[version]
 
+    def put(self, dep, aid, exposure):
+        if exposure is None:
+            self.by_deployment[dep].pop(aid, None)
+            self.by_advisory[aid].pop(dep, None)
+        else:
+            self.by_deployment[dep][aid] = exposure
+            self.by_advisory[aid][dep] = exposure
 
-    def publish(self, advisory, installations):
-        aid = advisory["advisory_id"]
-        package = package_key(advisory)
-        ranges = compile_ranges(package[0], advisory["ranges"])
-        self.ranges[aid] = ranges
-        self.by_package.setdefault(package, []).append(aid)
-        self.matches.pop(package, None)
-        exposure = open_exposure(advisory["published_day"], advisory["severity"])
-        opened = []
-        for dep, version in installations:
-            if contains(ranges, version_key(package[0], version)):
-                self.by_deployment[dep][aid] = exposure
-                opened.append(dep)
-        return exposure, opened
+    def revision_index(self, aid, day):
+        return bisect_right(self.revisions[aid], day, key=lambda item: item[0][0]) - 1
 
-    def scan(self, dep, before, after, advisories, day):
-        current = self.by_deployment[dep]
-        opened, closed = {}, {}
-        for package in before.keys() | after.keys():
-            old_version = before.get(package)
-            new_version = after.get(package)
-            if old_version == new_version:
-                continue
-            previous = self.matching(package, old_version) if old_version else set()
-            following = self.matching(package, new_version) if new_version else set()
-            for aid in previous - following:
-                exposure = closed[aid] = current.pop(aid)
-                timeline = self.closed[dep].get(aid)
-                if timeline is None:
-                    timeline = self.closed[dep][aid] = ClosedIntervals()
-                timeline.opened.append(self.ordinals[exposure.opened_day])
-                timeline.closed.append(self.ordinals[day])
-            for aid in following - previous:
-                exposure = open_exposure(day, advisories[aid]["severity"])
-                current[aid] = opened[aid] = exposure
-        return opened, closed
+    def advisory_at(self, aid, day, cutoff):
+        index = self.revision_index(aid, day)
+        if index < 0:
+            return None
+        record, ranges = self.revisions[aid][index][1]
+        flag = self.flags.get(aid)
+        since = flag[1] if flag and flag[0] <= cutoff else None
+        return dict(record, exploited_day=since), ranges, index
+
+    def opened_at(self, dep, aid, package, scan_index, revision_index, cutoff):
+        scans, revisions = self.timeline.scans[dep], self.revisions[aid]
+        opened = None
+        while revision_index >= 0:
+            scan = scans[scan_index]
+            moment, (_, ranges) = revisions[revision_index]
+            if not contains(ranges, scan.versions.get(package)):
+                break
+            if scan.moment > moment:
+                opened = scan.moment[0]
+                scan_index = self.timeline.visible_scan(scans, scan_index - 1, cutoff)
+            else:
+                opened = moment[0]
+                revision_index -= 1
+        return opened

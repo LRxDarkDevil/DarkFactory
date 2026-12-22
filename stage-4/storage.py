@@ -15,7 +15,8 @@ from validation import APIError, integer, require, reset
 STAGE_1_FORMAT = "exposure-stage-1/journal/1"
 STAGE_2_FORMAT = "exposure-stage-2/journal/1"
 LEGACY_FORMAT = "exposure-stage-3/journal/1"
-FORMAT = "exposure-stage-3/journal/2"
+STAGE_3_FORMAT = "exposure-stage-3/journal/2"
+FORMAT = "exposure-stage-4/journal/1"
 
 
 def encode(value):
@@ -68,9 +69,9 @@ def checksum_journal(initial, encoded, format_name, floor):
     return digest.hexdigest()
 
 
-def compact_document(initial, encoded, floor):
+def compact_document(initial, encoded, floor, import_floor=0):
     journal = zlib.compress("\n".join(encoded).encode("ascii"), level=1)
-    contents = {"format": FORMAT, "reset": initial, "history_floor": floor,
+    contents = {"format": FORMAT, "reset": initial, "history_floor": floor, "import_floor": import_floor,
                 "journal": base64.b64encode(journal).decode("ascii")}
     return dict(contents, checksum=hashlib.sha256(encode(contents).encode()).hexdigest())
 
@@ -89,11 +90,13 @@ def read_document(document):
     try:
         require(type(document) is dict)
         format_name = document["format"]
-        history_formats = (FORMAT, LEGACY_FORMAT)
+        history_formats = (FORMAT, STAGE_3_FORMAT, LEGACY_FORMAT)
         require(format_name in (*history_formats, STAGE_2_FORMAT, STAGE_1_FORMAT))
         expected = {"format", "reset", "journal", "checksum"}
         if format_name in history_formats:
             expected.add("history_floor")
+        if format_name == FORMAT:
+            expected.add("import_floor")
         require(document.keys() == expected)
         initial, journal = document["reset"], document["journal"]
         floor = integer(document.get("history_floor", 0))
@@ -102,7 +105,7 @@ def read_document(document):
         if initial != EMPTY_RESET:
             reset(initial)
 
-        if format_name == FORMAT:
+        if format_name in (FORMAT, STAGE_3_FORMAT):
             require(type(journal) is str)
             contents = {key: value for key, value in document.items() if key != "checksum"}
             expected_checksum = hashlib.sha256(encode(contents).encode()).hexdigest()
@@ -120,6 +123,8 @@ def read_document(document):
         candidate = restore(initial, events, floor)
         if format_name not in history_formats:
             candidate.history_floor = candidate.day
+        candidate.import_floor = (integer(document["import_floor"], 0, candidate.day)
+                                  if format_name == FORMAT else candidate.day)
         require(candidate.history_floor <= candidate.day)
         return candidate, encoded
     except (AttributeError, KeyError, IndexError, ValueError, TypeError, RecursionError, zlib.error):
@@ -141,6 +146,7 @@ class Store:
         config = decode(row[0]) if row else {"reset": EMPTY_RESET, "history_floor": 0}
         self.events = [event for event, in self.db.execute("SELECT event FROM journal ORDER BY id")]
         self.state = restore(config["reset"], map(json.loads, self.events), config["history_floor"])
+        self.state.import_floor = config.get("import_floor", 0)
 
     def record(self, event, encoded_body):
         encoded = encode(event)
@@ -149,9 +155,11 @@ class Store:
         self.events.append(encoded)
 
     def replace(self, state, encoded):
+        config = {"reset": state.initial, "history_floor": state.history_floor,
+                  "import_floor": state.import_floor}
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO configuration (id, body) VALUES (1, ?)",
-                            (encode({"reset": state.initial, "history_floor": state.history_floor}),))
+                            (encode(config),))
             self.db.execute("DELETE FROM journal")
             self.db.executemany("INSERT INTO journal (event) VALUES (?)",
                                 ((event,) for event in encoded))

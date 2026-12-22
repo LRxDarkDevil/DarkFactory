@@ -1,4 +1,4 @@
-"""Strict JSON validation for the Stage 3 HTTP contract."""
+"""Strict JSON validation for the Stage 4 HTTP contract."""
 
 import re
 from package_versions import ECOSYSTEMS, version_key
@@ -105,7 +105,7 @@ def validate_range(kind, interval):
     require(start is None or end is None or start < end)
 
 
-def validate(operation, body):
+def validate(operation, body, advisory_ecosystem=None):
     if operation in ("release", "yank"):
         optional = ("ecosystem", "requires") if operation == "release" else ("ecosystem",)
         fields(body, ("package", "version", "day"), optional)
@@ -128,8 +128,25 @@ def validate(operation, body):
         integer(body["likelihood"], 0, 1000)
         for interval in array(body["ranges"], 1, 10):
             validate_range(kind, interval)
-    elif operation == "exploited":
+    elif operation == "amendment":
+        fields(body, ("day",), ("ranges", "severity"))
+        require(len(body) > 1)
+        if "severity" in body:
+            integer(body["severity"], 0, 100)
+        if "ranges" in body:
+            for interval in array(body["ranges"], 1, 10):
+                validate_range(advisory_ecosystem, interval)
+    elif operation == "withdrawal":
         fields(body, ("day",))
+    elif operation == "exploited":
+        fields(body, ("day",), ("since",))
+        if "since" in body:
+            integer(body["since"], 0, integer(body["day"]))
+    elif operation == "acceptance":
+        fields(body, ("deployment_id", "advisory_id", "until", "day"))
+        matching(body["deployment_id"], ID)
+        matching(body["advisory_id"], ID)
+        integer(body["until"], integer(body["day"]))
     elif operation == "scan":
         fields(body, ("day", "packages"))
         packages = []

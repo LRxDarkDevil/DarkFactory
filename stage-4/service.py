@@ -5,7 +5,7 @@ from concurrent.futures import Future
 from queue import Empty, SimpleQueue
 from threading import Lock, Thread
 
-from routes import exposure_args, historical_day, issue, resolve, split
+from routes import exposure_args, historical_day, issue, resolve, split, summary_time
 from state import State
 from storage import Store, compact_document, decode, encode, read_document
 from validation import APIError, require, reset, validate
@@ -97,8 +97,9 @@ class Service:
                 with self.lock:
                     initial = self.store.state.initial
                     history_floor = self.store.state.history_floor
+                    import_floor = self.store.state.import_floor
                     events = self.store.events.copy()
-                return 200, compact_document(initial, events, history_floor)
+                return 200, compact_document(initial, events, history_floor, import_floor)
             if route and route.name in ("reset", "import"):
                 return self.replace(route.name, self.parse(raw_body))
             args = (route, target, method, path, query, headers, raw_body)
@@ -155,10 +156,10 @@ class Service:
                 return 200, {"advisory": record}
             if name == "exposures":
                 return 200, state.exposure_page(caller, *exposure_args(state, caller, query))
-            return 200, state.risk.at(historical_day(state, query))
+            return 200, state.summary_at(*summary_time(state, query))
 
         body = self.parse(raw_body)
-        validate(name, body)
+        validate(name, body, record["ecosystem"] if route.resource == "advisory" else None)
         key = headers.get("Idempotency-Key")
         require(type(key) is str and 1 <= len(key) <= 200,
                 "Idempotency-Key must have 1 to 200 characters")

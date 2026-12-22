@@ -103,7 +103,7 @@ class TestService(unittest.TestCase):
         for token, expected in [("unknown", 401), ("ops", 403), ("scan", 404)]:
             self.assertEqual(self.call("POST", path, token, None)[0], expected)
         self.assertEqual(self.call("POST", "/deployments/d/scans", "scan", None)[0], 422)
-        self.write("/plans", "ops", {"day": 8, "slots": 0}, 201)
+        self.write("/plans", "ops", {"day": 22, "slots": 0}, 201)
         reply = self.write("/deployments/d/scans", "scan", {
             "day": 7, "packages": [{"package": "unknown", "version": "1.0.0"}],
         }, 409)
