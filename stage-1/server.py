@@ -1,78 +1,70 @@
-"""HTTP entry point for the Stage 1 service."""
+"""ASGI entry point for the Stage 1 service."""
 
+import asyncio
 import os
-import socket
 import sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from concurrent.futures import Future
+
+import uvicorn
 
 from service import Service
 from storage import encode
 
 
-class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def setup(self):
-        super().setup()
-        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.connection.settimeout(30)
-
-    def request_body(self):
-        length = self.headers.get("Content-Length")
-        if length is None:
-            if self.headers.get("Transfer-Encoding") == "chunked":
-                return self.read_chunks()
-            return b""
-        if not length.isascii() or not length.isdecimal():
-            self.close_connection = True
-            return b""
-        return self.rfile.read(int(length))
-
-    def read_chunks(self):
-        chunks = []
-        try:
-            while True:
-                line = self.rfile.readline(65536)
-                length = int(line.split(b";", 1)[0].strip(), 16)
-                if length < 0:
-                    break
-                if length == 0:
-                    while (line := self.rfile.readline(65536)) not in (b"\r\n", b""):
-                        continue
-                    return b"".join(chunks)
-                chunks.append(self.rfile.read(length))
-                if self.rfile.read(2) != b"\r\n":
-                    break
-        except (ValueError, OverflowError):
-            pass
-        self.close_connection = True
-        return b""
-
-    def handle_request(self):
-        raw = self.request_body()
-        status, body = self.server.service.request(self.command, self.path, self.headers, raw)
-        payload = b"" if body is None else encode(body).encode("utf-8")
-        self.send_response(status)
-        if body is not None:
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        if self.command != "HEAD" and payload:
-            self.wfile.write(payload)
-
-    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = handle_request
-
-    def log_message(self, fmt, *args):
-        # Request paths may contain sensitive identifiers. Keep routine requests out of logs.
-        pass
+REQUEST_HEADERS = {
+    b"authorization": "Authorization",
+    b"idempotency-key": "Idempotency-Key",
+}
+JSON_HEADER = (b"content-type", b"application/json")
 
 
-class Server(ThreadingHTTPServer):
-    request_queue_size = 128
+def encode_reply(reply):
+    status, body = reply
+    if body is None:
+        return status, [], b""
+    payload = encode(body).encode("utf-8")
+    return status, [JSON_HEADER, (b"content-length", str(len(payload)).encode())], payload
 
-    def __init__(self, address, service):
+
+class Application:
+    def __init__(self, service):
         self.service = service
-        super().__init__(address, Handler)
+
+    async def __call__(self, scope, receive, send):
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body.extend(message["body"])
+            if not message.get("more_body", False):
+                break
+
+        method = scope["method"]
+        path = scope["raw_path"].decode("latin-1")
+        query = scope["query_string"].decode("latin-1")
+        url = f"{path}?{query}" if query else path
+        headers = {}
+        for name, value in scope["headers"]:
+            if name in REQUEST_HEADERS:
+                headers.setdefault(REQUEST_HEADERS[name], value.decode("latin-1"))
+
+        args = (method, url, headers, body)
+        if path.startswith("/_test/"):
+            # Transferring a full fleet can require substantial JSON and disk work.
+            status, response_headers, payload = await asyncio.to_thread(self.transfer, args)
+        else:
+            reply = self.service.dispatch(*args)
+            if isinstance(reply, Future):
+                # A disconnected client must not cancel an operation already in the journal queue.
+                reply = await asyncio.shield(asyncio.wrap_future(reply))
+            status, response_headers, payload = encode_reply(reply)
+
+        await send({"type": "http.response.start", "status": status, "headers": response_headers})
+        await send({"type": "http.response.body", "body": payload})
+
+    def transfer(self, args):
+        return encode_reply(self.service.request(*args))
 
 
 def main():
@@ -81,8 +73,9 @@ def main():
     port = int(os.environ.get("PORT", "8080"))
     service = Service(database)
     try:
-        with Server(("", port), service) as server:
-            server.serve_forever()
+        uvicorn.run(Application(service), host="0.0.0.0", port=port, interface="asgi3",
+                    http="h11", loop="asyncio", lifespan="off", proxy_headers=False,
+                    access_log=False, backlog=256, timeout_keep_alive=30)
     finally:
         service.close()
 

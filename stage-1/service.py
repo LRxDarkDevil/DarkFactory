@@ -61,6 +61,10 @@ class Service:
             return error.status, error.body
 
     def request(self, method, url, headers, raw_body):
+        reply = self.dispatch(method, url, headers, raw_body)
+        return reply.result() if isinstance(reply, Future) else reply
+
+    def dispatch(self, method, url, headers, raw_body):
         path, query = split(url)
         route, target = resolve(method, path)
         try:
@@ -74,7 +78,7 @@ class Service:
                 return self.replace(route.name, self.parse(raw_body))
             future = Future()
             self.pending.put((future, (route, target, method, path, query, headers, raw_body)))
-            return future.result()
+            return future
         except APIError as error:
             return error.status, error.body
 
