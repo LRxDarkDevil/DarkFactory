@@ -67,7 +67,7 @@ def test_past(lived):                                                           
 def test_as_of_values(lived):                                                    # items 71, 74
     s = lived
     for path in READS:
-        for bad in ("41", "-1", "", "x", "1.0", "1e1", "None", "null", "true", "9" * 40,
+        for bad in ("41", "-1", "", "x", "1.0", "1e1", "None", "null", "true", "9" * 40, "9" * 5000,
                     "\u0661", "0x1", "1,2"):
             assert code(s.get(path, as_of=bad)) == INVALID, (path, bad)
         for good in (0, 40):

@@ -18,20 +18,26 @@ import time
 HERE = pathlib.Path(__file__).resolve().parent
 WORK = HERE.parents[2]
 PORT = 18200
-STAGE = "stage-2"
-STAGE_1_IMAGE = "exposure-audit:9504f96368a4"            # the accepted stage 1
+STAGE = "stage-3"
+EARLIER = {1: "exposure-audit:9504f96368a4", 2: "exposure-audit-2:a02fb6b6dc73"}   # accepted
 # name -> (pytest arguments, containers it needs)
 PARTS = {
     "contract": (["test_contract.py", "test_domain.py", "test_ecosystems.py"], 1),
+    "requirements": (["test_requirements.py", "-s"], 1),
+    "past": (["test_past.py"], 2),
     "state": (["test_state.py"], 2),
     "fuzz-a": (["test_fuzz.py", "-k", "random_run and not across and not from and (0 or 1 or 2 or 3)"], 1),
     "fuzz-b": (["test_fuzz.py", "-k", "random_run and not across and not from and not (0 or 1 or 2 or 3)"], 1),
     "fuzz-import": (["test_fuzz.py", "-k", "across_import"], 2),
     "fuzz-kill": (["test_fuzz.py", "-k", "across_kills"], 1),
-    "upgrade": (["test_fuzz.py", "-k", "from_stage_1"], 1),
+    "upgrade-1": (["test_fuzz.py", "-k", "from_stage_1"], 2),
+    "upgrade-2": (["test_fuzz.py", "-k", "from_stage_2"], 2),
     "dashboard": (["test_dashboard.py"], 1),
     "load-spread": (["test_load.py", "-s", "-k", "spread"], 1),
     "load-dense": (["test_load.py", "-s", "-k", "dense"], 1),
+    "load-history": (["test_history.py", "-s", "-k", "whole"], 1),
+    "chains-none": (["test_history.py", "-s", "-k", "no_way_out"], 1),
+    "chains-long": (["test_history.py", "-s", "-k", "one_long_way"], 1),
 }
 
 
@@ -68,8 +74,9 @@ def play(parts: dict, containers: Containers, logs: pathlib.Path) -> bool:
                    "--tb=short", "--durations=3", "--url", started[0][1],
                    "--container", started[0][0]]
         command += ["--other-url", started[1][1]] if count > 1 else []
-        if name == "upgrade":
-            command += ["--stage-1-url", containers.start(STAGE_1_IMAGE)[1]]
+        for stage, old in EARLIER.items():
+            if name in (f"upgrade-{stage}", "past"):
+                command += [f"--stage-{stage}-url", containers.start(old)[1]]
         if name == "dashboard":
             command += ["--shots", str(logs / "shots")]
         log = (logs / f"{name}.log").open("w", encoding="utf-8")
@@ -112,7 +119,7 @@ def main() -> None:
         run("git", "-c", "safe.directory=*", "clone", "-q", "--no-checkout",
             str(WORK / "result"), str(clone))
         run("git", "-C", str(clone), "checkout", "-q", commit)
-        image, began = f"exposure-audit-2:{commit[:12]}", time.monotonic()
+        image, began = f"exposure-audit-3:{commit[:12]}", time.monotonic()
         with (logs / "build.log").open("w", encoding="utf-8") as out:
             subprocess.run(["docker", "build", "-t", image, str(clone / STAGE)], check=True,
                            stdout=out, stderr=subprocess.STDOUT)
