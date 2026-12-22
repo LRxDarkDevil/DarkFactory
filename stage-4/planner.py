@@ -194,6 +194,8 @@ class Planning:
             dep: record for dep, record in state.deployments.items()
             if day % 7 in record["windows"] and not state.frozen(dep, day)
         }
+        team_factors = {team: state.follow_through.factor(team, day) for team in state.teams}
+        self.confidence = {dep: team_factors[record["team_id"]] for dep, record in self.available.items()}
         self.horizons = {
             dep: min((window - day) % 7 or 7 for window in record["windows"]) + 14
             for dep, record in self.available.items()
@@ -260,7 +262,7 @@ class Planning:
             coverage = self.releases(package)
             costs = self.costs(dep, package)
             total += costs[coverage.positions[initial]] - costs[coverage.positions[target]]
-        return total * self.available[dep]["criticality"]
+        return total * self.available[dep]["criticality"] * self.confidence[dep] // 1000
 
     def generate(self):
         pending = defaultdict(list)

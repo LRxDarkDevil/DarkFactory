@@ -111,6 +111,8 @@ class ExposureIndex:
 
     def opened_at(self, dep, aid, package, scan_index, revision_index, cutoff):
         scans, revisions = self.timeline.scans[dep], self.revisions[aid]
+        if scan_index >= 12:
+            return self.opened_from_masks(dep, aid, package, scan_index, revision_index, cutoff)
         opened = None
         while revision_index >= 0:
             scan = scans[scan_index]
@@ -124,3 +126,31 @@ class ExposureIndex:
                 opened = moment[0]
                 revision_index -= 1
         return opened
+
+
+    def opened_from_masks(self, dep, aid, package, scan_index, revision_index, cutoff, visible=None):
+        masks = self.timeline.scan_masks(dep)
+        scans, revisions = masks.scans, self.revisions[aid]
+        if visible is None:
+            visible = masks.visible(cutoff, self.timeline.cutoffs[-1][1], scan_index)
+        opening = None
+        while revision_index >= 0:
+            moment, (_, ranges) = revisions[revision_index]
+            matched = masks.matches((aid, revision_index), package, ranges, contains)
+            last_bit = 1 << scan_index
+            if not matched & last_bit:
+                return opening
+            before_revision = visible & masks.before(moment)
+            later = visible & ~before_revision
+            failure = later & ~matched
+            if failure:
+                after_failure = later & ~((1 << failure.bit_length()) - 1)
+                return scans[(after_failure & -after_failure).bit_length() - 1].moment[0]
+            first_scan = before_revision.bit_length() - 1
+            if not matched & (1 << first_scan):
+                return scans[(later & -later).bit_length() - 1].moment[0]
+            opening = moment[0]
+            visible = before_revision
+            scan_index = first_scan
+            revision_index -= 1
+        return opening

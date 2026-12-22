@@ -101,3 +101,17 @@ class TestStageFour(unittest.TestCase):
         self.assertEqual(self.risk("?as_of=10&known=13"), 0)
         self.call("GET", "/summary?known=12", status=422)
         self.call("GET", "/deployments/d?as_of=10&known=12", status=422)
+
+
+    def test_historical_opening_skips_invisible_scan_positions(self):
+        for day in range(2, 22):
+            self.scan(day, "1.0.0")
+        self.post("/advisories/A/amendments", "feed", {"day": 22, "severity": 75})
+        self.scan(18, "2.0.0")
+        before = self.exposure("?as_of=19&known=21")[0]
+        after = self.exposure("?as_of=19&known=22")[0]
+        self.assertEqual((before["opened_day"], after["opened_day"]), (2, 19))
+        self.assertEqual((before["fix_by"], after["fix_by"]), (9, 26))
+        self.assertEqual(self.exposure()[0]["fix_by"], 49)
+        self.assertEqual(self.risk("?as_of=19&known=21"), 1820)
+        self.assertEqual(self.risk("?as_of=19&known=22"), 364)

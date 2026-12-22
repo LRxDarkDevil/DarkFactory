@@ -8,7 +8,8 @@ from dependencies import Dependencies
 from exposure import ExposureIndex, contains, open_exposure, row
 from history import RiskHistory
 from reads import ReadView, read_summary
-from timeline import Timeline
+from fleet_timeline import Timeline
+from follow_through import FollowThrough
 from planner import make_upgrades
 from validation import APIError
 from package_versions import describe_package, package_key, version_key
@@ -41,6 +42,7 @@ class State:
             for item in initial["deployments"]
         }
         self.timeline = Timeline(self.deployments)
+        self.follow_through = FollowThrough(self.deployments)
         self.packages = {dep: {} for dep in self.deployments}
         self.dependencies = Dependencies()
         self.releases = defaultdict(dict)
@@ -197,6 +199,7 @@ class State:
     def apply_scan(self, target, body, moment):
         timeline = self.timeline
         point = timeline.scan(target, moment, sorted(map(describe_package, body["packages"]), key=package_key))
+        self.follow_through.observed(target, moment[0], point.versions, self.day)
         scans = timeline.scans[target]
         index = timeline.scan_index(target, moment[0], self.sequence)
         previous = scans[index - 1]
@@ -204,8 +207,8 @@ class State:
         changed = {package for package in previous.versions.keys() | point.versions.keys()
                    if previous.versions.get(package) != point.versions.get(package)}
         late = moment[0] < self.day
-        if late:
-            timeline.retro(moment[0], self.day, self.sequence, deployment=target)
+        if late and changed:
+            timeline.retro(moment[0], self.day, self.sequence, deployment=target, packages=changed)
         for package in changed:
             before = self.exposures.matching(package, previous.versions.get(package))
             after = self.exposures.matching(package, point.versions.get(package))
@@ -291,7 +294,9 @@ class State:
             self.freezes[body["deployment_id"]].append((body["from"], body["until"]))
         elif operation == "plan":
             plan = reply["plan"]
-            self.plans[self.day] = dict(plan, upgrades=list(map(describe_package, plan["upgrades"])))
+            upgrades = list(map(describe_package, plan["upgrades"]))
+            self.plans[self.day] = dict(plan, upgrades=upgrades)
+            self.follow_through.planned(self.day, upgrades)
 
     def exposure_page(self, caller, dep, limit, after, ecosystem, day, cutoff):
         if day != self.day:
