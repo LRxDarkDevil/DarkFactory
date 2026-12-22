@@ -33,3 +33,4 @@ Items 1 to 62 stay in force: see the ledgers of stages 1 and 2. Numbers continue
 3. Packages that require each other in a cycle with nothing above them have no top-level package, so `via` is `[]`.
 4. "Added to the plan together" in rule 4 includes the upgrades the plan already has for that deployment: rule 3 is judged on all of them at once, and a shared slot already paid for costs nothing.
 5. `as_of` equal to the highest accepted day shows the same as a read without it.
+6. Items 70 and 79: an exact search over general requirement graphs can be exponential. The bar is every fleet inside the volume limits in the auditor's load and chain shapes: under 1 s and no incomplete plan. A purpose-built shape beyond those is reported to the lead and is not a BLOCK by itself. Rule 4 binds only plans that take fewer than `slots` slots, so filling the remaining slots with legal upgrades is a valid way out when the search budget ends.
